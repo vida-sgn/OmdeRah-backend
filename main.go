@@ -87,57 +87,7 @@ func run() error {
 
 	srv := &server{store: store, tokens: auth.NewTokens(jwtSecret, tokenTTL), uploadDir: uploadDir}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", srv.handleHealth)
-	mux.HandleFunc("GET /api/categories", srv.handleCategories)
-	mux.HandleFunc("GET /api/products", srv.handleProducts)
-	mux.HandleFunc("GET /api/products/{id}", srv.handleProduct)
-	mux.HandleFunc("GET /api/suppliers", srv.handleSuppliers)
-	mux.HandleFunc("GET /api/suppliers/{id}", srv.handleSupplier)
-	// Buy requests of the home page are public; the buyer dashboard routes are
-	// buyer-only and scoped to the caller.
-	mux.HandleFunc("GET /api/buy-requests", srv.handleBuyRequests)
-	mux.Handle("POST /api/buyer/requests", srv.authRequired(http.HandlerFunc(srv.handleCreateBuyRequest)))
-	mux.Handle("GET /api/buyer/requests", srv.authRequired(http.HandlerFunc(srv.handleMyBuyRequests)))
-	mux.Handle("GET /api/buyer/requests/{id}", srv.authRequired(http.HandlerFunc(srv.handleMyBuyRequest)))
-	mux.Handle("GET /api/buyer/orders", srv.authRequired(http.HandlerFunc(srv.handleMyOrders)))
-	mux.Handle("GET /api/buyer/orders/{id}", srv.authRequired(http.HandlerFunc(srv.handleMyOrder)))
-	// Placing an order from an agreed negotiation: the seller side reads the
-	// same rows and moves them along the delivery stages.
-	mux.Handle("POST /api/buyer/orders", srv.authRequired(http.HandlerFunc(srv.handleCreateBuyerOrder)))
-	mux.Handle("GET /api/seller/orders", srv.authRequired(http.HandlerFunc(srv.handleSellerOrders)))
-	mux.Handle("PATCH /api/seller/orders/{id}", srv.authRequired(http.HandlerFunc(srv.handleSellerOrderStatus)))
-	// Negotiations: the buyer dashboard lists its threads, the seller dashboard
-	// the same rows from the seller side; both carry the chat, the proposals
-	// and the invoice preview.
-	mux.Handle("GET /api/buyer/negotiations", srv.authRequired(http.HandlerFunc(srv.handleBuyerNegotiations)))
-	mux.Handle("POST /api/buyer/negotiations", srv.authRequired(http.HandlerFunc(srv.handleCreateBuyerNegotiation)))
-	mux.Handle("GET /api/buyer/negotiations/{id}", srv.authRequired(http.HandlerFunc(srv.handleBuyerNegotiation)))
-	mux.Handle("GET /api/buyer/negotiations/{id}/invoice", srv.authRequired(http.HandlerFunc(srv.handleBuyerNegotiationInvoice)))
-	mux.Handle("POST /api/buyer/negotiations/{id}/messages", srv.authRequired(http.HandlerFunc(srv.handleBuyerNegotiationMessage)))
-	mux.Handle("POST /api/buyer/negotiations/{id}/proposals", srv.authRequired(http.HandlerFunc(srv.handleBuyerNegotiationProposal)))
-	mux.Handle("POST /api/buyer/negotiations/{id}/proposals/{proposalId}/accept", srv.authRequired(http.HandlerFunc(srv.handleBuyerProposalAccept)))
-	mux.Handle("GET /api/seller/negotiations", srv.authRequired(http.HandlerFunc(srv.handleSellerNegotiations)))
-	mux.Handle("GET /api/seller/negotiations/{id}", srv.authRequired(http.HandlerFunc(srv.handleSellerNegotiation)))
-	mux.Handle("POST /api/seller/negotiations/{id}/messages", srv.authRequired(http.HandlerFunc(srv.handleSellerNegotiationMessage)))
-	mux.Handle("POST /api/seller/negotiations/{id}/proposals", srv.authRequired(http.HandlerFunc(srv.handleSellerNegotiationProposal)))
-	// Seller dashboard: the seeded showcase blocks plus the live counts, and the
-	// products the caller publishes for its own shop.
-	mux.Handle("GET /api/seller/dashboard", srv.authRequired(http.HandlerFunc(srv.handleSellerDashboard)))
-	mux.Handle("GET /api/seller/products", srv.authRequired(http.HandlerFunc(srv.handleSellerProducts)))
-	mux.Handle("POST /api/seller/products", srv.authRequired(http.HandlerFunc(srv.handleCreateSellerProduct)))
-	mux.HandleFunc("POST /api/auth/send-otp", srv.handleSendOTP)
-	mux.HandleFunc("POST /api/auth/verify-otp", srv.handleVerifyOTP)
-	mux.Handle("GET /api/auth/me", srv.authRequired(http.HandlerFunc(srv.handleMe)))
-	// Supplier registration wizard: seller-only, one dossier per account.
-	mux.Handle("POST /api/supplier-registrations", srv.authRequired(http.HandlerFunc(srv.handleCreateRegistration)))
-	mux.Handle("GET /api/supplier-registrations/me", srv.authRequired(http.HandlerFunc(srv.handleMyRegistration)))
-	mux.Handle("GET /api/supplier-registrations/{id}", srv.authRequired(http.HandlerFunc(srv.handleRegistration)))
-	mux.Handle("PATCH /api/supplier-registrations/{id}/step1", srv.authRequired(http.HandlerFunc(srv.handleStep1)))
-	mux.Handle("PATCH /api/supplier-registrations/{id}/step2", srv.authRequired(http.HandlerFunc(srv.handleStep2)))
-	mux.Handle("PATCH /api/supplier-registrations/{id}/step3", srv.authRequired(http.HandlerFunc(srv.handleStep3)))
-	mux.Handle("POST /api/supplier-registrations/{id}/documents", srv.authRequired(http.HandlerFunc(srv.handleUploadDocument)))
-	mux.Handle("POST /api/supplier-registrations/{id}/submit", srv.authRequired(http.HandlerFunc(srv.handleSubmitRegistration)))
+	mux := srv.routes()
 
 	httpServer := &http.Server{
 		Addr:              listenAddr,
@@ -175,6 +125,64 @@ func run() error {
 	}
 
 	return nil
+}
+
+// routes registers every endpoint of the API. The tests build the same mux, so
+// the routing table they exercise is the one the command serves.
+func (s *server) routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("GET /api/categories", s.handleCategories)
+	mux.HandleFunc("GET /api/products", s.handleProducts)
+	mux.HandleFunc("GET /api/products/{id}", s.handleProduct)
+	mux.HandleFunc("GET /api/suppliers", s.handleSuppliers)
+	mux.HandleFunc("GET /api/suppliers/{id}", s.handleSupplier)
+	// Buy requests of the home page are public; the buyer dashboard routes are
+	// buyer-only and scoped to the caller.
+	mux.HandleFunc("GET /api/buy-requests", s.handleBuyRequests)
+	mux.Handle("POST /api/buyer/requests", s.authRequired(http.HandlerFunc(s.handleCreateBuyRequest)))
+	mux.Handle("GET /api/buyer/requests", s.authRequired(http.HandlerFunc(s.handleMyBuyRequests)))
+	mux.Handle("GET /api/buyer/requests/{id}", s.authRequired(http.HandlerFunc(s.handleMyBuyRequest)))
+	mux.Handle("GET /api/buyer/orders", s.authRequired(http.HandlerFunc(s.handleMyOrders)))
+	mux.Handle("GET /api/buyer/orders/{id}", s.authRequired(http.HandlerFunc(s.handleMyOrder)))
+	// Placing an order from an agreed negotiation: the seller side reads the
+	// same rows and moves them along the delivery stages.
+	mux.Handle("POST /api/buyer/orders", s.authRequired(http.HandlerFunc(s.handleCreateBuyerOrder)))
+	mux.Handle("GET /api/seller/orders", s.authRequired(http.HandlerFunc(s.handleSellerOrders)))
+	mux.Handle("PATCH /api/seller/orders/{id}", s.authRequired(http.HandlerFunc(s.handleSellerOrderStatus)))
+	// Negotiations: the buyer dashboard lists its threads, the seller dashboard
+	// the same rows from the seller side; both carry the chat, the proposals
+	// and the invoice preview.
+	mux.Handle("GET /api/buyer/negotiations", s.authRequired(http.HandlerFunc(s.handleBuyerNegotiations)))
+	mux.Handle("POST /api/buyer/negotiations", s.authRequired(http.HandlerFunc(s.handleCreateBuyerNegotiation)))
+	mux.Handle("GET /api/buyer/negotiations/{id}", s.authRequired(http.HandlerFunc(s.handleBuyerNegotiation)))
+	mux.Handle("GET /api/buyer/negotiations/{id}/invoice", s.authRequired(http.HandlerFunc(s.handleBuyerNegotiationInvoice)))
+	mux.Handle("POST /api/buyer/negotiations/{id}/messages", s.authRequired(http.HandlerFunc(s.handleBuyerNegotiationMessage)))
+	mux.Handle("POST /api/buyer/negotiations/{id}/proposals", s.authRequired(http.HandlerFunc(s.handleBuyerNegotiationProposal)))
+	mux.Handle("POST /api/buyer/negotiations/{id}/proposals/{proposalId}/accept", s.authRequired(http.HandlerFunc(s.handleBuyerProposalAccept)))
+	mux.Handle("GET /api/seller/negotiations", s.authRequired(http.HandlerFunc(s.handleSellerNegotiations)))
+	mux.Handle("GET /api/seller/negotiations/{id}", s.authRequired(http.HandlerFunc(s.handleSellerNegotiation)))
+	mux.Handle("POST /api/seller/negotiations/{id}/messages", s.authRequired(http.HandlerFunc(s.handleSellerNegotiationMessage)))
+	mux.Handle("POST /api/seller/negotiations/{id}/proposals", s.authRequired(http.HandlerFunc(s.handleSellerNegotiationProposal)))
+	// Seller dashboard: the seeded showcase blocks plus the live counts, and the
+	// products the caller publishes for its own shop.
+	mux.Handle("GET /api/seller/dashboard", s.authRequired(http.HandlerFunc(s.handleSellerDashboard)))
+	mux.Handle("GET /api/seller/products", s.authRequired(http.HandlerFunc(s.handleSellerProducts)))
+	mux.Handle("POST /api/seller/products", s.authRequired(http.HandlerFunc(s.handleCreateSellerProduct)))
+	mux.HandleFunc("POST /api/auth/send-otp", s.handleSendOTP)
+	mux.HandleFunc("POST /api/auth/verify-otp", s.handleVerifyOTP)
+	mux.Handle("GET /api/auth/me", s.authRequired(http.HandlerFunc(s.handleMe)))
+	// Supplier registration wizard: seller-only, one dossier per account.
+	mux.Handle("POST /api/supplier-registrations", s.authRequired(http.HandlerFunc(s.handleCreateRegistration)))
+	mux.Handle("GET /api/supplier-registrations/me", s.authRequired(http.HandlerFunc(s.handleMyRegistration)))
+	mux.Handle("GET /api/supplier-registrations/{id}", s.authRequired(http.HandlerFunc(s.handleRegistration)))
+	mux.Handle("PATCH /api/supplier-registrations/{id}/step1", s.authRequired(http.HandlerFunc(s.handleStep1)))
+	mux.Handle("PATCH /api/supplier-registrations/{id}/step2", s.authRequired(http.HandlerFunc(s.handleStep2)))
+	mux.Handle("PATCH /api/supplier-registrations/{id}/step3", s.authRequired(http.HandlerFunc(s.handleStep3)))
+	mux.Handle("POST /api/supplier-registrations/{id}/documents", s.authRequired(http.HandlerFunc(s.handleUploadDocument)))
+	mux.Handle("POST /api/supplier-registrations/{id}/submit", s.authRequired(http.HandlerFunc(s.handleSubmitRegistration)))
+
+	return mux
 }
 
 // handleHealth reports liveness; it is used by the frontend and by monitoring.
