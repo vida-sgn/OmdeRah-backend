@@ -16,32 +16,38 @@ go run .
 The server listens on **http://localhost:8080**.
 
 On the first start it creates `backend/omderah.db` (gitignored, kept as a local file)
-and seeds five tables from the frontend data:
+and seeds eight tables from the frontend data:
 
-| Table          | Rows | Source                                                                        |
-| -------------- | ---- | ----------------------------------------------------------------------------- |
-| `categories`   | 8    | `app/(main)/page.tsx`                                                          |
-| `products`     | 9    | `components/search/SearchResults.tsx` (ids 1-6) + `app/(main)/page.tsx` (ids 7-9) |
-| `suppliers`    | 3    | `app/(main)/page.tsx`                                                          |
-| `buy_requests` | 3    | `app/(main)/page.tsx` (`BUY_REQUESTS`)                                         |
-| `orders`       | 5    | `app/(dashboard)/buyer/dashboard/page.tsx` (`ORDERS`)                          |
+| Table                   | Rows | Source                                                                        |
+| ----------------------- | ---- | ----------------------------------------------------------------------------- |
+| `categories`            | 8    | `app/(main)/page.tsx`                                                          |
+| `products`              | 9    | `components/search/SearchResults.tsx` (ids 1-6) + `app/(main)/page.tsx` (ids 7-9) |
+| `suppliers`             | 3    | `app/(main)/page.tsx`                                                          |
+| `buy_requests`          | 3    | `app/(main)/page.tsx` (`BUY_REQUESTS`)                                         |
+| `orders`                | 5    | `app/(dashboard)/buyer/dashboard/page.tsx` (`ORDERS`)                          |
+| `negotiations`          | 3    | `app/(dashboard)/buyer/negotiations/page.tsx` (`NEGOTIATIONS`)                 |
+| `negotiation_messages`  | 5    | `app/(main)/chat/page.tsx` (first thread) + one opening message per thread      |
+| `negotiation_proposals` | 3    | one price proposal per thread (`components/chat/ProposalCard.tsx` example)      |
 
 Every seeder uses `INSERT … ON CONFLICT DO NOTHING`, so later starts are
 no-ops — existing rows (including hand-edited ones) are left untouched. Apart
-from the seed buyer below, the `users` and `otp_codes` tables start empty; rows
-appear as people log in.
+from the seed accounts below, the `users` and `otp_codes` tables start empty;
+rows appear as people log in.
 
-The seeded buy requests and orders belong to a **seed dev buyer**, created by
-the seeder when it is missing:
+The seeded buy requests, orders and negotiations belong to a **seed dev buyer**
+and the negotiations' seller side to a **seed dev seller**, both created by the
+seeder when they are missing:
 
-| Phone | Role | Purpose |
-| ----- | ---- | ------- |
-| `9120000000` | `buyer` | Owner of the seeded `buy_requests` and `orders` rows. |
+| Phone       | Role     | Purpose                                                                                  |
+| ----------- | -------- | ---------------------------------------------------------------------------------------- |
+| `9120000000`| `buyer`  | Owner of the seeded `buy_requests`, `orders` and `negotiations` rows.                     |
+| `9121111111`| `seller` | Seller side (`seller_id`) of the seeded `negotiations`; `GET /api/seller/negotiations`.    |
 
 Log in with `09120000000` (the code still comes back as `dev_code`) and the
 buyer endpoints return those rows; every other account starts with an empty
-dashboard. The seed buyer is only created, never updated: an account that
-already uses that phone keeps its stored role.
+dashboard. The seller rows are reached the same way with `09121111111`. Both
+seed accounts are only created, never updated: an account that already uses
+that phone keeps its stored role.
 
 To use a different database file:
 
@@ -65,6 +71,15 @@ OMDERAH_DB=./tmp/dev.db go run .
 | GET    | `/api/buyer/requests/{id}` | One of the caller's requests (owner only).             |
 | GET    | `/api/buyer/orders`  | The caller's orders, optional `?status=` filter, paged.      |
 | GET    | `/api/buyer/orders/{id}` | One of the caller's orders (owner only).                |
+| GET    | `/api/buyer/negotiations` | The caller's negotiations, `?tab=`/`?q=` filters, paged. |
+| GET    | `/api/buyer/negotiations/{id}` | One negotiation with messages, proposals and invoice (owner only). |
+| GET    | `/api/buyer/negotiations/{id}/invoice` | The invoice preview object of one negotiation.      |
+| POST   | `/api/buyer/negotiations/{id}/messages` | Send a message → `201`.                            |
+| POST   | `/api/buyer/negotiations/{id}/proposals` | Send a price proposal → `201`.                    |
+| POST   | `/api/buyer/negotiations/{id}/proposals/{proposalId}/accept` | Accept a seller proposal → `200`. |
+| GET    | `/api/seller/negotiations` | The same negotiations from the seller side, paged.         |
+| POST   | `/api/seller/negotiations/{id}/messages` | Seller reply → `201`.                             |
+| POST   | `/api/seller/negotiations/{id}/proposals` | Seller counter-proposal → `201`.                  |
 | POST   | `/api/auth/send-otp` | Request a 4-digit login code (see below).                     |
 | POST   | `/api/auth/verify-otp` | Exchange a code for a JWT.                                 |
 | GET    | `/api/auth/me`       | Caller account from the bearer token; `401` without one.       |
@@ -90,8 +105,9 @@ formatted Persian text (`۲۳,۰۰۰ کالا`).
 
 ### List envelope
 
-`/api/products`, `/api/suppliers`, `/api/buy-requests`, `/api/buyer/requests` and
-`/api/buyer/orders` return:
+`/api/products`, `/api/suppliers`, `/api/buy-requests`, `/api/buyer/requests`,
+`/api/buyer/orders`, `/api/buyer/negotiations` and `/api/seller/negotiations`
+return:
 
 ```json
 {"items":[ ... ],"total":9,"page":1,"per_page":12,"total_pages":1}
@@ -202,6 +218,128 @@ Every `/api/buyer/*` route sits behind `authRequired` **and** the `buyer` role:
 no token answers `401 {"error":"missing bearer token"}`, a seller token answers
 `403 {"error":"only buyer accounts can use the buyer area"}`, and a record of
 another buyer answers `403` as described above.
+
+## Negotiations
+
+The negotiations page (`app/(dashboard)/buyer/negotiations/page.tsx`), the chat
+page (`app/(main)/chat/page.tsx` — that is where the chat itself lives; the
+negotiations page only links to it with "ادامه گفتگو") and the invoice preview
+(`components/InvoicePreviewModal.tsx`) are mirrored by three tables. The seller
+dashboard's bot-negotiation table (`app/(dashboard)/seller/dashboard/page.tsx`,
+`BotNegotiationRow`) is a read-only summary of the **same** rows:
+`GET /api/seller/negotiations` returns them from the seller side, there is no
+separate bot system.
+
+| Frontend (`NegotiationItem`) | API / column | Note |
+| ---------------------------- | ------------ | ---- |
+| `title` | `product_title` | Same naming as the orders. |
+| `supplier` | `supplier_name` | Verbatim. |
+| `repName`, `location` | `rep_name`, `location` | Verbatim (`مازندران · بابل`). |
+| `basePrice` | `base_price` | Integer tomans per kilo (`۱۳۰,۰۰۰` → `130000`); the Persian digits and the "تومان/کیلو" suffix are presentation. |
+| `lastOffer` | `last_offer_price` | Same; a new proposal moves it. |
+| `unitWeight`, `bagsText` | `unit_weight_label`, `bags_text` | Labels as written (`۵,۰۰۰ کیلوگرم`, `۵۰۰ کیسه ۱۰ کیلوگرمی`). |
+| `statusType` | `status` | `negotiating`, `agreed` or `expired` — the three values of the type. |
+| `statusLabel` | `status_label` | The badge text the page prints (`در حال مذاکره`, `در انتظار پاسخ فروشنده`, `توافق‌شده · آماده پیش‌فاکتور`). |
+| `discountPercent` | `discount_percent` | Stored as text so `۲.۳٪` survives verbatim. |
+| `savingsAmount`, `goodsTotal`, `shippingCost`, `finalAmount` | `savings_amount`, `goods_total`, `shipping_cost`, `final_amount` | Integer tomans, as stored. |
+| `image` | `image_url` | Verbatim. |
+| `categoryGroup` | `category_group` | Derived from `is_archived` (`active` / `archived`), the two tabs of the page. |
+| `timeText` | `created_at` | Relative label → unix seconds; `updated_at` moves with every write. |
+| `id`, `code`, `invoiceCode` | `id`, `code`, `invoice_code` | `code` is `UNIQUE` (`NEGO-1405-01`). |
+
+Messages follow `MessageBubble` (`from`/`author`/`time` → `sender_role`,
+`sender_name`, `created_at`) and proposals follow `ProposalCard`
+(`unitPrice`/`volume` → `price`, `quantity_label`; `accepted` → `status`):
+
+```json
+{
+  "id": 1, "code": "NEGO-1405-01", "invoice_code": "INV-1405-8821",
+  "category_group": "active", "buyer_id": 2, "seller_id": 3, "product_id": 1,
+  "product_title": "برنج طارم هاشمی درجه یک", "supplier_name": "شالیکوبی خوشه طلایی",
+  "rep_name": "حسین رضایی", "location": "مازندران · بابل",
+  "base_price": 130000, "last_offer_price": 126000,
+  "unit_weight_label": "۵,۰۰۰ کیلوگرم", "bags_text": "۵۰۰ کیسه ۱۰ کیلوگرمی",
+  "status": "negotiating", "status_label": "در حال مذاکره",
+  "discount_percent": "۳٪", "savings_amount": 20000000,
+  "goods_total": 630000000, "shipping_cost": 3000000, "final_amount": 633000000,
+  "image_url": "https://images.unsplash.com/…", "is_archived": false,
+  "created_at": 1791071400, "updated_at": 1791071460,
+  "messages": [
+    {"id": 1, "negotiation_id": 1, "sender_role": "buyer", "sender_name": "خریدار",
+     "body": "برای ۵ تن برنج، قیمت هر کیلو ۱۲۶,۰۰۰ تومان و تحویل تهران در ۲ روز امکان دارد؟",
+     "created_at": 1791071400}
+  ],
+  "proposals": [
+    {"id": 1, "negotiation_id": 1, "offered_by": "seller", "price": 126000,
+     "quantity_label": "۵,۰۰۰ کیلوگرم", "status": "pending", "created_at": 1791071460}
+  ],
+  "invoice": { "negotiation_id": 1, "invoice_code": "INV-1405-8821", "code": "NEGO-1405-01",
+               "title": "…", "supplier": "…", "rep_name": "…", "location": "…",
+               "unit_weight": "۵,۰۰۰ کیلوگرم", "bags_text": "…", "last_offer": 126000,
+               "base_price": 130000, "discount_percent": "۳٪", "savings_amount": 20000000,
+               "goods_total": 630000000, "shipping_cost": 3000000, "final_amount": 633000000,
+               "status": "negotiating", "status_label": "در حال مذاکره", "issued_at": 1791071400 }
+}
+```
+
+`GET /api/buyer/negotiations/{id}` returns that object; the list endpoints
+return the negotiation fields only (without `messages`/`proposals`/`invoice`),
+inside the usual list envelope.
+
+### Routes
+
+| Route | Behaviour |
+| ----- | --------- |
+| `GET /api/buyer/negotiations` | The caller's threads, newest first, paged. `?tab=active` or `?tab=archived` keeps one page tab (any other value → `400 {"error":"tab must be active or archived"}`); `?q=` matches the product title, the supplier name or the code, like the page filter. |
+| `GET /api/buyer/negotiations/{id}` | One thread with `messages` (oldest first), `proposals` (oldest first) and the `invoice` preview; `404` if unknown, `403 {"error":"the negotiation belongs to another account"}` for a foreign id. |
+| `GET /api/buyer/negotiations/{id}/invoice` | The `invoice` object alone. Its fields are exactly the ones `InvoicePreviewModal` reads from `item`; the party blocks, the delivery terms and the payment date of the modal are frontend constants and stay there. |
+| `POST /api/buyer/negotiations/{id}/messages` | `{"body":"…"}` → `201` with the stored message. `body` is trimmed and required. |
+| `POST /api/buyer/negotiations/{id}/proposals` | `{"price":124000,"quantity_label":"۵,۰۰۰ کیلوگرم"}` → `201` with the proposal, `status: "pending"`; it also sets `last_offer_price` to that price and touches `updated_at`. No total is recomputed. |
+| `POST /api/buyer/negotiations/{id}/proposals/{proposalId}/accept` | Accepts one **pending seller** proposal → `200` with the reloaded thread: that proposal becomes `accepted`, every other pending proposal of the thread becomes `rejected`, and the negotiation becomes `status: "agreed"` with the page's agreed label. Money fields stay as stored. |
+| `GET /api/seller/negotiations` | The same rows filtered by `seller_id`, same `?tab=`/`?q=`/paging. |
+| `POST /api/seller/negotiations/{id}/messages` | Seller reply → `201`; the bubble is labelled `rep_name · supplier_name`, the author line of the chat page. |
+| `POST /api/seller/negotiations/{id}/proposals` | Seller offer or counter-offer → `201`, `offered_by: "seller"`, same `last_offer_price` update. |
+
+Accepts report their own conflicts:
+
+| Case | Answer |
+| ---- | ------ |
+| Proposal of another thread or unknown id | `404 {"error":"proposal not found"}` |
+| Proposal already `accepted`/`rejected` | `409 {"error":"only a pending proposal can be accepted"}` |
+| Proposal offered by the buyer itself | `409 {"error":"only a seller proposal can be accepted"}` |
+
+A message posted through the API is labelled `خریدار` on the buyer side (the
+accounts only carry a phone; the buyer dashboard prints its own bubbles as
+"شما") and `rep_name · supplier_name` on the seller side, which is the author
+line of the chat example.
+
+### Seed data
+
+The three rows of `NEGOTIATIONS`, all on the `active` tab (so `?tab=archived`
+is empty), with the seeded buyer as `buyer_id` and the seeded seller as
+`seller_id`. The first thread carries the chat example of
+`app/(main)/chat/page.tsx` — the buyer's question, the seller's answer and its
+`۱۲۶,۰۰۰` proposal — the second is the agreed one (`توافق‌شده · آماده پیش‌فاکتور`,
+its proposal is already `accepted`), the third opens with the buyer's `۹۵,۰۰۰`
+offer and waits for the seller. Proposals repeat the stored
+`last_offer_price`; the seed never invents a different price.
+
+```console
+$ curl -H "Authorization: Bearer $BUYER_TOKEN" \
+    "http://localhost:8080/api/buyer/negotiations?tab=active"
+{"items":[{"id":1,"code":"NEGO-1405-01",…,"status":"negotiating"}, …],
+ "total":3,"page":1,"per_page":12,"total_pages":1}
+
+$ curl -H "Authorization: Bearer $BUYER_TOKEN" \
+    "http://localhost:8080/api/buyer/negotiations?q=پسته"
+{"items":[{"id":2,"code":"NEGO-1405-02",…,"status":"agreed"}],
+ "total":1,"page":1,"per_page":12,"total_pages":1}
+```
+
+Both areas share the guard rules of the rest of the dashboard: no token →
+`401`, a buyer token on `/api/seller/*` →
+`403 {"error":"only seller accounts can use the seller area"}`, a seller token on
+`/api/buyer/*` → `403 {"error":"only buyer accounts can use the buyer area"}`.
 
 ## Phone-OTP auth
 
@@ -412,11 +550,13 @@ backend/
 ├── api_auth.go          # /api/auth handlers (OTP issue/verify, me)
 ├── api_buy_requests.go  # /api/buy-requests and /api/buyer/requests handlers, buyerOnly guard
 ├── api_orders.go        # /api/buyer/orders handlers
+├── api_negotiations.go  # /api/buyer/negotiations and /api/seller/negotiations handlers,
+│                        # sellerArea guard, message/proposal payloads
 ├── api_registrations.go # /api/supplier-registrations handlers, upload rules, step validation
 ├── internal/auth/       # phone normalisation, role check, JWT issue/verify
 ├── internal/db/db.go    # SQLite connection, schema, migration runner
 ├── internal/db/*.go     # categories.go / products.go / suppliers.go / auth.go /
-│                        # registrations.go / buy_requests.go / orders.go
+│                        # registrations.go / buy_requests.go / orders.go / negotiations.go
 ├── uploads/             # registration documents (gitignored, created on start)
 ├── omderah.db           # created on first run (gitignored)
 └── go.mod
@@ -445,3 +585,7 @@ backend/
   (`۱۴۰۵-۰۸۴۲` → `1405-0842`); they are `UNIQUE`, so a re-seed never duplicates a
   row. Buy requests and orders are read-only for the client apart from publishing
   a request: there is no status-transition endpoint yet.
+- Negotiations are never repriced by the backend: a proposal only moves
+  `last_offer_price` to the offered price, and accepting one flips the proposal
+  and negotiation statuses, leaving `goods_total`, `shipping_cost`,
+  `final_amount` and `savings_amount` exactly as stored.

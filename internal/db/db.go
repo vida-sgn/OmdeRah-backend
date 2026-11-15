@@ -161,6 +161,68 @@ var schema = []string{
 		created_at        INTEGER NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS orders_buyer_idx ON orders (buyer_id, status)`,
+	// negotiations mirrors the NEGOTIATIONS array of the buyer negotiations
+	// page (app/(dashboard)/buyer/negotiations/page.tsx): one thread per deal.
+	// The money fields are stored, never recomputed, and the seller dashboard
+	// reads the same rows from the seller side.
+	`CREATE TABLE IF NOT EXISTS negotiations (
+		id                INTEGER PRIMARY KEY AUTOINCREMENT,
+		code              TEXT    NOT NULL UNIQUE,
+		invoice_code      TEXT    NOT NULL,
+		buyer_id          INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+		seller_id         INTEGER REFERENCES users (id) ON DELETE SET NULL,
+		product_id        INTEGER REFERENCES products (id) ON DELETE SET NULL,
+		product_title     TEXT    NOT NULL,
+		supplier_name     TEXT    NOT NULL,
+		rep_name          TEXT    NOT NULL,
+		location          TEXT    NOT NULL,
+		base_price        INTEGER NOT NULL DEFAULT 0,
+		last_offer_price  INTEGER NOT NULL DEFAULT 0,
+		unit_weight_label TEXT    NOT NULL,
+		bags_text         TEXT    NOT NULL,
+		status            TEXT    NOT NULL
+			CHECK (status IN ('negotiating', 'agreed', 'expired')),
+		status_label      TEXT    NOT NULL,
+		discount_percent  TEXT    NOT NULL,
+		savings_amount    INTEGER NOT NULL DEFAULT 0,
+		goods_total       INTEGER NOT NULL DEFAULT 0,
+		shipping_cost     INTEGER NOT NULL DEFAULT 0,
+		final_amount      INTEGER NOT NULL DEFAULT 0,
+		image_url         TEXT    NOT NULL DEFAULT '',
+		is_archived       INTEGER NOT NULL DEFAULT 0,
+		created_at        INTEGER NOT NULL,
+		updated_at        INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS negotiations_buyer_idx
+		ON negotiations (buyer_id, is_archived, created_at)`,
+	`CREATE INDEX IF NOT EXISTS negotiations_seller_idx
+		ON negotiations (seller_id, is_archived, created_at)`,
+	// negotiation_messages is the chat thread of one negotiation; the bubble
+	// shapes come from components/chat/MessageBubble.tsx.
+	`CREATE TABLE IF NOT EXISTS negotiation_messages (
+		id             INTEGER PRIMARY KEY AUTOINCREMENT,
+		negotiation_id INTEGER NOT NULL REFERENCES negotiations (id) ON DELETE CASCADE,
+		sender_role    TEXT    NOT NULL CHECK (sender_role IN ('buyer', 'seller')),
+		sender_name    TEXT    NOT NULL,
+		body           TEXT    NOT NULL,
+		created_at     INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS negotiation_messages_negotiation_idx
+		ON negotiation_messages (negotiation_id, created_at)`,
+	// negotiation_proposals holds the price offers of both parties; the card
+	// shape comes from components/chat/ProposalCard.tsx.
+	`CREATE TABLE IF NOT EXISTS negotiation_proposals (
+		id             INTEGER PRIMARY KEY AUTOINCREMENT,
+		negotiation_id INTEGER NOT NULL REFERENCES negotiations (id) ON DELETE CASCADE,
+		offered_by     TEXT    NOT NULL CHECK (offered_by IN ('buyer', 'seller')),
+		price          INTEGER NOT NULL,
+		quantity_label TEXT    NOT NULL,
+		status         TEXT    NOT NULL DEFAULT 'pending'
+			CHECK (status IN ('pending', 'accepted', 'rejected')),
+		created_at     INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS negotiation_proposals_negotiation_idx
+		ON negotiation_proposals (negotiation_id, created_at)`,
 }
 
 // Open opens (creating it when missing) the SQLite database at path, applies the
@@ -221,6 +283,16 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	if err := ensureOrders(ctx, tx, buyerID); err != nil {
+		return err
+	}
+
+	// The negotiations need both parties: the seeded buyer above and the seeded
+	// seller, which is created when it is missing.
+	sellerID, err := ensureSeedSeller(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := ensureNegotiations(ctx, tx, buyerID, sellerID); err != nil {
 		return err
 	}
 
