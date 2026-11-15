@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"omderah-backend/internal/auth"
 	"omderah-backend/internal/db"
 )
 
@@ -34,12 +35,16 @@ const (
 	defaultPerPage = 12
 	maxPerPage     = 100
 
+	// maxRequestBody caps the JSON bodies of the auth endpoints.
+	maxRequestBody = 8 << 10
+
 	shutdownGracePeriod = 5 * time.Second
 )
 
 // server carries the dependencies shared by the HTTP handlers.
 type server struct {
-	store *db.Store
+	store  *db.Store
+	tokens *auth.Tokens
 }
 
 func main() {
@@ -60,7 +65,15 @@ func run() error {
 	}
 	defer store.Close()
 
-	srv := &server{store: store}
+	// Production must set JWT_SECRET; the fallback only exists so a fresh clone
+	// runs without configuration.
+	jwtSecret := os.Getenv("JWT_SECRET")
+	if jwtSecret == "" {
+		jwtSecret = auth.DevSecret
+		log.Print("JWT_SECRET is not set: falling back to the development secret, set JWT_SECRET in production")
+	}
+
+	srv := &server{store: store, tokens: auth.NewTokens(jwtSecret, tokenTTL)}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", srv.handleHealth)
@@ -69,6 +82,9 @@ func run() error {
 	mux.HandleFunc("GET /api/products/{id}", srv.handleProduct)
 	mux.HandleFunc("GET /api/suppliers", srv.handleSuppliers)
 	mux.HandleFunc("GET /api/suppliers/{id}", srv.handleSupplier)
+	mux.HandleFunc("POST /api/auth/send-otp", srv.handleSendOTP)
+	mux.HandleFunc("POST /api/auth/verify-otp", srv.handleVerifyOTP)
+	mux.Handle("GET /api/auth/me", srv.authRequired(http.HandlerFunc(srv.handleMe)))
 
 	httpServer := &http.Server{
 		Addr:              listenAddr,
@@ -133,7 +149,7 @@ func withCORS(next http.Handler) http.Handler {
 		if r.Header.Get("Origin") == allowedOrigin {
 			w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 			w.Header().Set("Access-Control-Max-Age", "600")
 		}
 
@@ -144,6 +160,67 @@ func withCORS(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// authRequired rejects requests without a valid bearer token and hands the
+// claims to the wrapped handler; protected routes reuse it.
+func (s *server) authRequired(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, ok := bearerToken(r.Header.Get("Authorization"))
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "missing bearer token")
+			return
+		}
+
+		claims, err := s.tokens.Parse(raw)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "invalid token")
+			return
+		}
+
+		next.ServeHTTP(w, r.WithContext(withClaims(r.Context(), claims)))
+	})
+}
+
+// bearerToken extracts the credentials of an "Authorization: Bearer <token>"
+// header.
+func bearerToken(header string) (string, bool) {
+	scheme, token, found := strings.Cut(header, " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", false
+	}
+
+	return token, true
+}
+
+// claimsKey types the context slot holding the claims of the caller.
+type claimsKey struct{}
+
+func withClaims(ctx context.Context, claims *auth.Claims) context.Context {
+	return context.WithValue(ctx, claimsKey{}, claims)
+}
+
+// claimsFrom returns the claims stored by authRequired.
+func claimsFrom(ctx context.Context) (*auth.Claims, bool) {
+	claims, ok := ctx.Value(claimsKey{}).(*auth.Claims)
+	return claims, ok
+}
+
+// decodeJSON reads a small JSON body into target, answering 400 on garbage.
+func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+
+	if err := json.NewDecoder(r.Body).Decode(target); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return false
+	}
+
+	return true
 }
 
 // writeJSON encodes payload as UTF-8 JSON (Persian titles stay unescaped).

@@ -2,7 +2,10 @@ module omderah-backend
 
 go 1.27
 
-require modernc.org/sqlite v1.62.0
+require (
+	github.com/golang-jwt/jwt/v5 v5.3.1
+	modernc.org/sqlite v1.62.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect

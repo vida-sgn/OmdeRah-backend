@@ -59,6 +59,25 @@ var schema = []string{
 		province       TEXT    NOT NULL DEFAULT '',
 		city           TEXT    NOT NULL DEFAULT ''
 	)`,
+	// users are created by a successful OTP login, never by a password.
+	`CREATE TABLE IF NOT EXISTS users (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		phone      TEXT    NOT NULL UNIQUE,
+		role       TEXT    NOT NULL CHECK (role IN ('buyer', 'seller')),
+		created_at INTEGER NOT NULL
+	)`,
+	// otp_codes keeps the login codes; timestamps are unix seconds.
+	`CREATE TABLE IF NOT EXISTS otp_codes (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		phone      TEXT    NOT NULL,
+		code       TEXT    NOT NULL,
+		role       TEXT    NOT NULL CHECK (role IN ('buyer', 'seller')),
+		expires_at INTEGER NOT NULL,
+		attempts   INTEGER NOT NULL DEFAULT 0,
+		used       INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS otp_codes_phone_idx ON otp_codes (phone, used)`,
 }
 
 // Open opens (creating it when missing) the SQLite database at path, applies the
