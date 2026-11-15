@@ -94,6 +94,14 @@ func run() error {
 	mux.HandleFunc("GET /api/products/{id}", srv.handleProduct)
 	mux.HandleFunc("GET /api/suppliers", srv.handleSuppliers)
 	mux.HandleFunc("GET /api/suppliers/{id}", srv.handleSupplier)
+	// Buy requests of the home page are public; the buyer dashboard routes are
+	// buyer-only and scoped to the caller.
+	mux.HandleFunc("GET /api/buy-requests", srv.handleBuyRequests)
+	mux.Handle("POST /api/buyer/requests", srv.authRequired(http.HandlerFunc(srv.handleCreateBuyRequest)))
+	mux.Handle("GET /api/buyer/requests", srv.authRequired(http.HandlerFunc(srv.handleMyBuyRequests)))
+	mux.Handle("GET /api/buyer/requests/{id}", srv.authRequired(http.HandlerFunc(srv.handleMyBuyRequest)))
+	mux.Handle("GET /api/buyer/orders", srv.authRequired(http.HandlerFunc(srv.handleMyOrders)))
+	mux.Handle("GET /api/buyer/orders/{id}", srv.authRequired(http.HandlerFunc(srv.handleMyOrder)))
 	mux.HandleFunc("POST /api/auth/send-otp", srv.handleSendOTP)
 	mux.HandleFunc("POST /api/auth/verify-otp", srv.handleVerifyOTP)
 	mux.Handle("GET /api/auth/me", srv.authRequired(http.HandlerFunc(srv.handleMe)))

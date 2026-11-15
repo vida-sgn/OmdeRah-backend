@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	// maxDocumentSize caps one uploaded licence or ID card.
-	maxDocumentSize = 5 << 20
+	// maxDocumentSize caps one uploaded licence or ID card; it matches the
+	// "حداکثر ۱۰ مگابایت" helper text of components/register/DocumentUpload.tsx.
+	maxDocumentSize = 10 << 20
 	// maxMultipartOverhead covers the multipart boundary, the part headers and
 	// the doc_type field that travel with the file.
 	maxMultipartOverhead = 64 << 10
@@ -277,7 +278,7 @@ func (s *server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 		// large part of the request, so report it as the oversized one.
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			writeError(w, http.StatusBadRequest, "file is larger than 5 MB")
+			writeError(w, http.StatusBadRequest, "file is larger than 10 MB")
 			return
 		}
 
@@ -298,7 +299,7 @@ func (s *server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(data) > maxDocumentSize {
-		writeError(w, http.StatusBadRequest, "file is larger than 5 MB")
+		writeError(w, http.StatusBadRequest, "file is larger than 10 MB")
 		return
 	}
 

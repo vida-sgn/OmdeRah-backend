@@ -15,6 +15,11 @@ import (
 // ErrNotFound is returned by the single-row lookups when nothing matches.
 var ErrNotFound = errors.New("not found")
 
+// seedEpoch is the newest date the buyer seed rows carry — 12 Mehr 1405
+// (2026-10-04) as unix seconds. The other seed dates are offsets from it, so
+// the seeded lists keep the order of the frontend arrays they mirror.
+const seedEpoch = 1791072000
+
 // Store wraps the SQLite connection pool.
 type Store struct {
 	conn *sql.DB
@@ -122,6 +127,40 @@ var schema = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS registration_documents_registration_idx
 		ON registration_documents (registration_id, doc_type)`,
+	// buy_requests mirrors the BUY_REQUESTS array of the home page: one row per
+	// wholesale demand a buyer publishes.
+	`CREATE TABLE IF NOT EXISTS buy_requests (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		buyer_id     INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+		title        TEXT    NOT NULL,
+		category     TEXT    NOT NULL DEFAULT '',
+		amount_label TEXT    NOT NULL,
+		city         TEXT    NOT NULL,
+		status       TEXT    NOT NULL,
+		is_urgent    INTEGER NOT NULL DEFAULT 0,
+		offers_count INTEGER NOT NULL DEFAULT 0,
+		created_at   INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS buy_requests_buyer_idx ON buy_requests (buyer_id, created_at)`,
+	// orders mirrors the ORDERS array of the buyer dashboard: the four delivery
+	// stages are the only statuses, and the rows stay read-only for now.
+	`CREATE TABLE IF NOT EXISTS orders (
+		id                INTEGER PRIMARY KEY,
+		order_number      TEXT    NOT NULL UNIQUE,
+		buyer_id          INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+		product_id        INTEGER REFERENCES products (id) ON DELETE SET NULL,
+		product_title     TEXT    NOT NULL,
+		unit_price        INTEGER NOT NULL DEFAULT 0,
+		image_url         TEXT    NOT NULL DEFAULT '',
+		supplier_name     TEXT    NOT NULL,
+		supplier_location TEXT    NOT NULL,
+		quantity_label    TEXT    NOT NULL,
+		total_price       INTEGER NOT NULL DEFAULT 0,
+		status            TEXT    NOT NULL
+			CHECK (status IN ('producing', 'loaded', 'transit', 'delivered')),
+		created_at        INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS orders_buyer_idx ON orders (buyer_id, status)`,
 }
 
 // Open opens (creating it when missing) the SQLite database at path, applies the
@@ -170,6 +209,19 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := seed(ctx, tx); err != nil {
 			return err
 		}
+	}
+
+	// The buy requests and the orders belong to the seeded dev buyer, so that
+	// account is created first and its id is shared by both seeders.
+	buyerID, err := ensureSeedBuyer(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := ensureBuyRequests(ctx, tx, buyerID); err != nil {
+		return err
+	}
+	if err := ensureOrders(ctx, tx, buyerID); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {

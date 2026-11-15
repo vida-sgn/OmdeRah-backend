@@ -16,17 +16,32 @@ go run .
 The server listens on **http://localhost:8080**.
 
 On the first start it creates `backend/omderah.db` (gitignored, kept as a local file)
-and seeds three tables from the frontend data:
+and seeds five tables from the frontend data:
 
-| Table        | Rows | Source                                                                        |
-| ------------ | ---- | ----------------------------------------------------------------------------- |
-| `categories` | 8    | `app/(main)/page.tsx`                                                          |
-| `products`   | 9    | `components/search/SearchResults.tsx` (ids 1-6) + `app/(main)/page.tsx` (ids 7-9) |
-| `suppliers`  | 3    | `app/(main)/page.tsx`                                                          |
+| Table          | Rows | Source                                                                        |
+| -------------- | ---- | ----------------------------------------------------------------------------- |
+| `categories`   | 8    | `app/(main)/page.tsx`                                                          |
+| `products`     | 9    | `components/search/SearchResults.tsx` (ids 1-6) + `app/(main)/page.tsx` (ids 7-9) |
+| `suppliers`    | 3    | `app/(main)/page.tsx`                                                          |
+| `buy_requests` | 3    | `app/(main)/page.tsx` (`BUY_REQUESTS`)                                         |
+| `orders`       | 5    | `app/(dashboard)/buyer/dashboard/page.tsx` (`ORDERS`)                          |
 
-Every seeder uses `INSERT … ON CONFLICT (id) DO NOTHING`, so later starts are
-no-ops — existing rows (including hand-edited ones) are left untouched. The
-`users` and `otp_codes` tables start empty; rows appear as people log in.
+Every seeder uses `INSERT … ON CONFLICT DO NOTHING`, so later starts are
+no-ops — existing rows (including hand-edited ones) are left untouched. Apart
+from the seed buyer below, the `users` and `otp_codes` tables start empty; rows
+appear as people log in.
+
+The seeded buy requests and orders belong to a **seed dev buyer**, created by
+the seeder when it is missing:
+
+| Phone | Role | Purpose |
+| ----- | ---- | ------- |
+| `9120000000` | `buyer` | Owner of the seeded `buy_requests` and `orders` rows. |
+
+Log in with `09120000000` (the code still comes back as `dev_code`) and the
+buyer endpoints return those rows; every other account starts with an empty
+dashboard. The seed buyer is only created, never updated: an account that
+already uses that phone keeps its stored role.
 
 To use a different database file:
 
@@ -44,6 +59,12 @@ OMDERAH_DB=./tmp/dev.db go run .
 | GET    | `/api/products/{id}` | One product; `404` `{"error":"product not found"}` if unknown. |
 | GET    | `/api/suppliers`     | Paged supplier list.                                         |
 | GET    | `/api/suppliers/{id}`| Supplier **plus its `products`**; `404` if unknown.            |
+| GET    | `/api/buy-requests`  | Public, paged list of the published buy requests.            |
+| POST   | `/api/buyer/requests` | Publish a buy request (buyer only) → `201`.                 |
+| GET    | `/api/buyer/requests` | The caller's own buy requests, paged.                       |
+| GET    | `/api/buyer/requests/{id}` | One of the caller's requests (owner only).             |
+| GET    | `/api/buyer/orders`  | The caller's orders, optional `?status=` filter, paged.      |
+| GET    | `/api/buyer/orders/{id}` | One of the caller's orders (owner only).                |
 | POST   | `/api/auth/send-otp` | Request a 4-digit login code (see below).                     |
 | POST   | `/api/auth/verify-otp` | Exchange a code for a JWT.                                 |
 | GET    | `/api/auth/me`       | Caller account from the bearer token; `401` without one.       |
@@ -69,7 +90,8 @@ formatted Persian text (`۲۳,۰۰۰ کالا`).
 
 ### List envelope
 
-`/api/products` and `/api/suppliers` return:
+`/api/products`, `/api/suppliers`, `/api/buy-requests`, `/api/buyer/requests` and
+`/api/buyer/orders` return:
 
 ```json
 {"items":[ ... ],"total":9,"page":1,"per_page":12,"total_pages":1}
@@ -93,6 +115,93 @@ formatted Persian text (`۲۳,۰۰۰ کالا`).
 
 `sort=relevant` is `id ASC`; `cheapest`/`expensive` order by `price_from`;
 `rating` orders by `rating_value` descending.
+
+## Buy requests and orders
+
+The home page's buy-request cards (`BUY_REQUESTS` in `app/(main)/page.tsx`) and
+the buyer dashboard's order table (`ORDERS` in
+`app/(dashboard)/buyer/dashboard/page.tsx`) are mirrored by two tables. The
+field names come from those two arrays; nothing is added:
+
+| Frontend (`BuyRequest` / `OrderItem`) | API / column | Note |
+| ------------------------------------- | ------------ | ---- |
+| `title`, `category`, `city` | `title`, `category`, `city` | Verbatim. |
+| `amount` | `amount_label` | The label as written (`۵ تن`, `۱۰,۰۰۰ عدد`). |
+| `status`, `isUrgent` | `status`, `is_urgent` | `status` is the Persian badge label; `is_urgent` is the flag behind it. |
+| `offers` (`۱۲ پیشنهاد`) | `offers_count` (`12`) | Number only; a new request starts at `0`. |
+| `time` (`۳۰ دقیقه پیش`) | `created_at` | Relative label → unix seconds. |
+| `id` (`۱۴۰۵-۰۸۴۲`) | `order_number` (`1405-0842`) | Persian digits folded to ASCII, unique. |
+| `productTitle`, `image`, `supplierName`, `supplierLocation` | `product_title`, `image_url`, `supplier_name`, `supplier_location` | Verbatim. |
+| `quantity` | `quantity_label` (`۱,۰۰۰ کیلوگرم`) | Label, not a number. |
+| `unitPrice`, `totalPrice` | `unit_price`, `total_price` | Integer tomans (`130000`, `130000000`); the dashboard's "هر کیلو … تومان" prefix and its Persian digits are presentation. |
+| `statusType`, `statusLabel` | `status` | The four ASCII stages are stored, the Persian label is the frontend's own mapping (`STATUS_BADGES`). |
+| — | `product_id` | `null`-able link to the seeded `products` row of that title. |
+
+```json
+{
+  "id": 1, "order_number": "1405-0842", "buyer_id": 2, "product_id": 1,
+  "product_title": "برنج طارم هاشمی درجه یک", "unit_price": 130000,
+  "image_url": "https://images.unsplash.com/…",
+  "supplier_name": "شالیکوبی خوشه طلایی", "supplier_location": "مازندران · بابل",
+  "quantity_label": "۱,۰۰۰ کیلوگرم", "total_price": 130000000,
+  "status": "producing", "created_at": 1791072000
+}
+```
+
+### Buy request routes
+
+| Route | Behaviour |
+| ----- | --------- |
+| `GET /api/buy-requests` | Public — no token, like the product list. Paged, newest first. |
+| `POST /api/buyer/requests` | Publishes a request for the caller → `201` with the stored row. |
+| `GET /api/buyer/requests` | The caller's own requests, paged. |
+| `GET /api/buyer/requests/{id}` | One request; `404` if unknown, `403 {"error":"the buy request belongs to another account"}` for a foreign id. |
+
+The dashboard's publish card only has one text input (`#quick-request`, placeholder
+"کالا، مقدار و مقصد را بنویسید…"), so `POST` splits that thought into the fields
+the home page's `BUY_REQUESTS` rows already carry: `title` (cargo and
+conditions), `amount_label` (مقدار) and `city` (مقصد) — all three required — plus
+the optional `category` (stored as `""` when omitted, the home page rows put
+their own "… · خریدار تأییدشده" label there) and `is_urgent`. `status` is derived
+server-side (`is_urgent` → `خرید فوری`, otherwise `در حال دریافت پیشنهاد`, the two
+labels of the frontend array) and `offers_count` always starts at `0`, so neither
+is accepted from a client. A missing required field answers
+`400 {"error":"validation failed","fields":{"<field>":"is required"}}`, like
+the wizard.
+
+```console
+$ curl -X POST http://localhost:8080/api/buyer/requests \
+    -H "Authorization: Bearer $BUYER_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"title":"خرید ۱,۰۰۰ کیلوگرم برنج طارم هاشمی · تحویل در تهران","category":"کشاورزی و غذایی · خریدار تأییدشده","amount_label":"۱,۰۰۰ کیلوگرم","city":"تهران","is_urgent":true}'
+{"id":4,"buyer_id":2,"title":"خرید ۱,۰۰۰ کیلوگرم برنج طارم هاشمی · تحویل در تهران",…,"status":"خرید فوری","is_urgent":true,"offers_count":0,"created_at":1794736815}
+```
+
+### Order routes
+
+Orders are **read-only** in this step: there is no status-transition endpoint
+and no order creation route (the dashboard only ever displays them).
+
+| Route | Behaviour |
+| ----- | --------- |
+| `GET /api/buyer/orders` | The caller's orders, newest first, paged. `?status=` keeps one stage; an unknown value answers `400`. |
+| `GET /api/buyer/orders/{id}` | One order; `404` if unknown, `403 {"error":"the order belongs to another account"}` for a foreign id. |
+
+`status` is one of `producing`, `loaded`, `transit`, `delivered` — the
+`statusType` values of the dashboard, enforced by a `CHECK` constraint on the
+table.
+
+```console
+$ curl -H "Authorization: Bearer $BUYER_TOKEN" \
+    "http://localhost:8080/api/buyer/orders?status=delivered"
+{"items":[{"id":4,"order_number":"1405-0821",…,"status":"delivered"},
+          {"id":5,"order_number":"1405-0815",…,"status":"delivered"}],
+ "total":2,"page":1,"per_page":12,"total_pages":1}
+```
+
+Every `/api/buyer/*` route sits behind `authRequired` **and** the `buyer` role:
+no token answers `401 {"error":"missing bearer token"}`, a seller token answers
+`403 {"error":"only buyer accounts can use the buyer area"}`, and a record of
+another buyer answers `403` as described above.
 
 ## Phone-OTP auth
 
@@ -249,7 +358,7 @@ trimmed. Lengths are counted in runes, so Persian names count as characters.
 | Rule | Behaviour |
 | ---- | --------- |
 | Accepted types | JPEG, PNG, WebP and PDF — the `accept` list of `DocumentUpload.tsx`. The type is sniffed from the bytes (`http.DetectContentType`), not trusted from the client header. |
-| Size | Max **5 MB** per file; larger answers `400 {"error":"file is larger than 5 MB"}`. The wizard's helper text says 10 MB, so the API is the stricter of the two. |
+| Size | Max **10 MB** per file — the "حداکثر ۱۰ مگابایت" helper text of `DocumentUpload.tsx`; larger answers `400 {"error":"file is larger than 10 MB"}`. |
 | Wrong type | `400 {"error":"unsupported file type: only JPEG, PNG, WebP and PDF files are accepted"}`. |
 | Unknown slot | `400` when `doc_type` is missing or not one of the two values. |
 | Storage | A random name under `backend/uploads/` (gitignored, created on start); the row keeps that path in `file_path` and the client name in `original_name`. |
@@ -301,10 +410,13 @@ backend/
 ├── api_products.go      # /api/products handlers
 ├── api_suppliers.go     # /api/suppliers handlers
 ├── api_auth.go          # /api/auth handlers (OTP issue/verify, me)
+├── api_buy_requests.go  # /api/buy-requests and /api/buyer/requests handlers, buyerOnly guard
+├── api_orders.go        # /api/buyer/orders handlers
 ├── api_registrations.go # /api/supplier-registrations handlers, upload rules, step validation
 ├── internal/auth/       # phone normalisation, role check, JWT issue/verify
 ├── internal/db/db.go    # SQLite connection, schema, migration runner
-├── internal/db/*.go     # categories.go / products.go / suppliers.go / auth.go / registrations.go
+├── internal/db/*.go     # categories.go / products.go / suppliers.go / auth.go /
+│                        # registrations.go / buy_requests.go / orders.go
 ├── uploads/             # registration documents (gitignored, created on start)
 ├── omderah.db           # created on first run (gitignored)
 └── go.mod
@@ -329,3 +441,7 @@ backend/
   refresh token yet (the token simply expires after 7 days).
 - `otp_codes` rows are kept as an audit trail of logins and rate-limit counters;
   there is no cleanup job yet.
+- Order numbers are the dashboard ids with Persian digits folded to ASCII
+  (`۱۴۰۵-۰۸۴۲` → `1405-0842`); they are `UNIQUE`, so a re-seed never duplicates a
+  row. Buy requests and orders are read-only for the client apart from publishing
+  a request: there is no status-transition endpoint yet.
