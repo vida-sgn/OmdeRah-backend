@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 )
 
 // Negotiation statuses, taken from the statusType values of the NegotiationItem
@@ -54,6 +56,22 @@ var (
 // seeded negotiations. Logging in with 09121111111 reaches that account, so the
 // seller routes return the same threads the buyer routes do.
 const seedSellerPhone = "9121111111"
+
+// negotiationCodePrefix and negotiationCodeWidth describe the seeded codes
+// ("NEGO-1405-01"); a thread created through POST /api/buyer/negotiations
+// continues that sequence ("NEGO-1405-04").
+const (
+	negotiationCodePrefix = "NEGO-1405-"
+	negotiationCodeWidth  = 2
+)
+
+// invoiceCodePrefix and invoiceCodeWidth describe the seeded invoice codes
+// ("INV-1405-8821"); a new thread continues the sequence with the highest
+// stored suffix plus one ("INV-1405-8822"), like the order numbers.
+const (
+	invoiceCodePrefix = "INV-1405-"
+	invoiceCodeWidth  = 4
+)
 
 // Negotiation is one deal thread.
 //
@@ -153,6 +171,25 @@ type NegotiationDetail struct {
 	Proposals []NegotiationProposal `json:"proposals"`
 	Invoice   NegotiationInvoice    `json:"invoice"`
 	Order     *Order                `json:"order"`
+}
+
+// NewNegotiation is one thread a buyer opens from a catalogue product through
+// POST /api/buyer/negotiations. A product only carries its supplier's name, so
+// the handler resolves the seller account behind that name first and passes its
+// id here: the thread belongs to that seller's dashboard from its first message.
+// The amounts start at the product's base price and no total is computed,
+// because nothing was negotiated yet.
+type NewNegotiation struct {
+	BuyerID         int64
+	SellerID        int64
+	ProductID       int64
+	ProductTitle    string
+	SupplierName    string
+	Location        string
+	BasePrice       int64
+	UnitWeightLabel string
+	ImageURL        string
+	CreatedAt       int64
 }
 
 // NegotiationQuery holds the list filters. Exactly one of BuyerID and SellerID
@@ -674,6 +711,98 @@ func (s *Store) CreateNegotiationProposal(ctx context.Context, negotiationID int
 	}
 
 	return proposal, nil
+}
+
+// CreateNegotiation opens one thread for a buyer: the code and the invoice code
+// continue the seed sequences, the seller is the account behind the product's
+// supplier and the status is the negotiating one. The supplier fields and the
+// base price come from the product the caller picked.
+func (s *Store) CreateNegotiation(ctx context.Context, negotiation NewNegotiation) (Negotiation, error) {
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return Negotiation{}, fmt.Errorf("begin negotiation: %w", err)
+	}
+	defer tx.Rollback()
+
+	const codeQuery = `SELECT code FROM negotiations WHERE code LIKE ?`
+
+	code, err := nextSeedCode(ctx, tx, codeQuery, negotiationCodePrefix, negotiationCodeWidth)
+	if err != nil {
+		return Negotiation{}, err
+	}
+
+	const invoiceCodeQuery = `SELECT invoice_code FROM negotiations WHERE invoice_code LIKE ?`
+
+	invoiceCode, err := nextSeedCode(ctx, tx, invoiceCodeQuery, invoiceCodePrefix, invoiceCodeWidth)
+	if err != nil {
+		return Negotiation{}, err
+	}
+
+	// rep_name and bags_text stay empty: a catalogue product knows neither the
+	// supplier's representative nor its bagging, so the API does not invent one.
+	const insert = `
+		INSERT INTO negotiations (code, invoice_code, buyer_id, seller_id, product_id,
+			product_title, supplier_name, rep_name, location, base_price, last_offer_price,
+			unit_weight_label, bags_text, status, status_label, discount_percent, savings_amount,
+			goods_total, shipping_cost, final_amount, image_url, is_archived, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', ?, ?, '', 0, 0, 0, 0, ?, 0, ?, ?)
+		RETURNING id`
+
+	var id int64
+	err = tx.QueryRowContext(ctx, insert,
+		code, invoiceCode, negotiation.BuyerID, negotiation.SellerID,
+		negotiation.ProductID, negotiation.ProductTitle,
+		negotiation.SupplierName, negotiation.Location, negotiation.BasePrice, negotiation.BasePrice,
+		negotiation.UnitWeightLabel, NegotiationNegotiating, NegotiationLabelNegotiating,
+		negotiation.ImageURL, negotiation.CreatedAt, negotiation.CreatedAt,
+	).Scan(&id)
+	if err != nil {
+		return Negotiation{}, fmt.Errorf("insert negotiation %s: %w", code, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Negotiation{}, fmt.Errorf("commit negotiation %s: %w", code, err)
+	}
+
+	return s.Negotiation(ctx, id)
+}
+
+// nextSeedCode returns the first free code of a seed sequence: the highest
+// stored suffix of the same prefix plus one, padded like the seed rows
+// ("NEGO-1405-03" → "NEGO-1405-04"). The query selects the stored values of
+// one column and takes the prefix as its single LIKE argument.
+func nextSeedCode(ctx context.Context, tx *sql.Tx, query, prefix string, width int) (string, error) {
+	rows, err := tx.QueryContext(ctx, query, prefix+"%")
+	if err != nil {
+		return "", fmt.Errorf("query %q codes: %w", prefix, err)
+	}
+	defer rows.Close()
+
+	highest := 0
+	for rows.Next() {
+		var stored string
+		if err := rows.Scan(&stored); err != nil {
+			return "", fmt.Errorf("scan code of %q: %w", prefix, err)
+		}
+
+		suffix, found := strings.CutPrefix(stored, prefix)
+		if !found {
+			continue
+		}
+
+		value, err := strconv.Atoi(suffix)
+		if err != nil {
+			continue
+		}
+		if value > highest {
+			highest = value
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("iterate codes of %q: %w", prefix, err)
+	}
+
+	return fmt.Sprintf("%s%0*d", prefix, width, highest+1), nil
 }
 
 // AcceptNegotiationProposal accepts one pending seller offer, rejects every

@@ -195,6 +195,35 @@ func (s *Store) Registration(ctx context.Context, id int64) (RegistrationDetail,
 	return detail, nil
 }
 
+// SellerIDByLegalName resolves the seller account behind a supplier name: the
+// catalogue stores the supplier of a product as a plain name, and the dossier of
+// a seller account carries the same legal name (POST /api/seller/products
+// publishes its rows with registration.LegalName). The reverse lookup keeps that
+// by-name link so a buyer thread opened from a product can be attached to the
+// seller that owns the storefront. A name without a seller dossier answers
+// ErrNotFound; the seller role is checked on the account, not on the status of
+// the dossier.
+func (s *Store) SellerIDByLegalName(ctx context.Context, legalName string) (int64, error) {
+	const query = `
+		SELECT registrations.user_id
+		FROM supplier_registrations AS registrations
+		JOIN users ON users.id = registrations.user_id
+		WHERE users.role = 'seller' AND registrations.legal_name = ?
+		ORDER BY registrations.id
+		LIMIT 1`
+
+	var userID int64
+	err := s.conn.QueryRowContext(ctx, query, legalName).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("query seller of supplier %q: %w", legalName, err)
+	}
+
+	return userID, nil
+}
+
 // UpdateStep1 overwrites the business and representative fields of a dossier.
 func (s *Store) UpdateStep1(ctx context.Context, id int64, step1 Step1Fields, now int64) error {
 	const query = `

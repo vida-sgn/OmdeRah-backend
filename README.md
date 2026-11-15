@@ -77,6 +77,7 @@ OMDERAH_DB=./tmp/dev.db go run .
 | GET    | `/api/buyer/orders/{id}` | One of the caller's orders (owner only).                |
 | POST   | `/api/buyer/orders`  | Place the order of an agreed negotiation (buyer only) → `201`. |
 | GET    | `/api/buyer/negotiations` | The caller's negotiations, `?tab=`/`?q=` filters, paged. |
+| POST   | `/api/buyer/negotiations` | Open a thread from a catalogue product (buyer only) → `201`. |
 | GET    | `/api/buyer/negotiations/{id}` | One negotiation with messages, proposals and invoice (owner only). |
 | GET    | `/api/buyer/negotiations/{id}/invoice` | The invoice preview object of one negotiation.      |
 | POST   | `/api/buyer/negotiations/{id}/messages` | Send a message → `201`.                            |
@@ -381,12 +382,14 @@ agreed thread and show the order number and stage afterwards.
 | Route | Behaviour |
 | ----- | --------- |
 | `GET /api/buyer/negotiations` | The caller's threads, newest first, paged. `?tab=active` or `?tab=archived` keeps one page tab (any other value → `400 {"error":"tab must be active or archived"}`); `?q=` matches the product title, the supplier name or the code, like the page filter. |
+| `POST /api/buyer/negotiations` | Opens a thread from one catalogue product → `201` with the stored thread (see “Opening a thread from a product”). |
 | `GET /api/buyer/negotiations/{id}` | One thread with `messages` (oldest first), `proposals` (oldest first), the `invoice` preview and `order` (the order placed from it, `null` until the buyer places one); `404` if unknown, `403 {"error":"the negotiation belongs to another account"}` for a foreign id. |
 | `GET /api/buyer/negotiations/{id}/invoice` | The `invoice` object alone. Its fields are exactly the ones `InvoicePreviewModal` reads from `item`; the party blocks, the delivery terms and the payment date of the modal are frontend constants and stay there. |
 | `POST /api/buyer/negotiations/{id}/messages` | `{"body":"…"}` → `201` with the stored message. `body` is trimmed and required. |
 | `POST /api/buyer/negotiations/{id}/proposals` | `{"price":124000,"quantity_label":"۵,۰۰۰ کیلوگرم"}` → `201` with the proposal, `status: "pending"`; it also sets `last_offer_price` to that price and touches `updated_at`. No total is recomputed. |
 | `POST /api/buyer/negotiations/{id}/proposals/{proposalId}/accept` | Accepts one **pending seller** proposal → `200` with the reloaded thread: that proposal becomes `accepted`, every other pending proposal of the thread becomes `rejected`, and the negotiation becomes `status: "agreed"` with the page's agreed label. Money fields stay as stored. |
 | `GET /api/seller/negotiations` | The same rows filtered by `seller_id`, same `?tab=`/`?q=`/paging. |
+| `GET /api/seller/negotiations/{id}` | One thread of the calling seller with the same detail object as the buyer route (`messages`, `proposals`, `invoice`, `order`); `404` if unknown, `403 {"error":"the negotiation belongs to another account"}` when its `seller_id` is not the caller. The seller chat page (`app/(dashboard)/seller/chat/page.tsx`) reads the history from it. |
 | `POST /api/seller/negotiations/{id}/messages` | Seller reply → `201`; the bubble is labelled `rep_name · supplier_name`, the author line of the chat page. |
 | `POST /api/seller/negotiations/{id}/proposals` | Seller offer or counter-offer → `201`, `offered_by: "seller"`, same `last_offer_price` update. |
 
@@ -402,6 +405,58 @@ A message posted through the API is labelled `خریدار` on the buyer side (t
 accounts only carry a phone; the buyer dashboard prints its own bubbles as
 "شما") and `rep_name · supplier_name` on the seller side, which is the author
 line of the chat example.
+
+### Opening a thread from a product
+
+The product page's “گفتگو با تأمین‌کننده” button starts a conversation about the
+product it shows, so `POST /api/buyer/negotiations` takes the one field that
+product page knows:
+
+```console
+$ curl -X POST http://localhost:8080/api/buyer/negotiations \
+    -H "Authorization: Bearer $BUYER_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"product_id":1}'
+{"id":4,"code":"NEGO-1405-04","invoice_code":"INV-1405-8822",
+ "category_group":"active","buyer_id":2,"seller_id":3,"product_id":1,
+ "product_title":"برنج طارم هاشمی درجه یک",
+ "supplier_name":"شالیکوبی خوشه طلایی","rep_name":"",
+ "location":"مازندران · بابل","base_price":128000,"last_offer_price":128000,
+ "unit_weight_label":"۵۰۰ کیلوگرم","bags_text":"","status":"negotiating",
+ "status_label":"در حال مذاکره","discount_percent":"","savings_amount":0,
+ "goods_total":0,"shipping_cost":0,"final_amount":0,"image_url":"…",
+ "is_archived":false,"created_at":1794736815,"updated_at":1794736815}
+```
+
+The server builds the whole row from the product, so a client can only choose
+what to talk about:
+
+| Thread field | Source |
+| ------------ | ------ |
+| `code` | The next free code of the seed sequence (`NEGO-1405-03` → `NEGO-1405-04`); `UNIQUE`, so two threads never share one. |
+| `invoice_code` | The next free invoice code of the seed sequence (`INV-1405-8821` → `INV-1405-8822`), the same rule as the order numbers. |
+| `buyer_id` | The caller. |
+| `seller_id` | The seller account behind `product.supplier_name`. The catalogue stores a supplier as a *name*, so the server resolves it against `supplier_registrations.legal_name` — the same by-name link `POST /api/seller/products` writes when it publishes a product as its seller (`supplier_name = registration.legal_name`) — and keeps the `user_id` of that seller account. A supplier whose legal name matches no seller dossier has nobody to answer, so the request answers `409` instead of opening a dead thread. |
+| `product_id`, `product_title`, `image_url` | The product. |
+| `supplier_name`, `location` | The product's `supplier_name`, `supplier_location`. |
+| `base_price`, `last_offer_price` | **The requested product's** `price_from` — the offer starts at that product's catalogue price. |
+| `unit_weight_label` | The product's `min_order_label`. |
+| `rep_name`, `bags_text`, `discount_percent` | Empty: a product knows neither the supplier's representative, nor its bagging, nor a discount. |
+| `savings_amount`, `goods_total`, `shipping_cost`, `final_amount` | `0` — nothing is negotiated or totalled yet; proposals only move `last_offer_price`, like everywhere else. |
+| `status`, `status_label` | `negotiating` and the negotiating label (`در حال مذاکره`). |
+| `is_archived`, `created_at`, `updated_at` | `false` and the server clock. |
+
+| Case | Answer |
+| ---- | ------ |
+| Verified body | `201` with the stored thread |
+| Missing/zero `product_id` | `400 {"error":"validation failed","fields":{"product_id":"is required"}}` |
+| Unknown product | `404 {"error":"product not found"}` |
+| Supplier without a seller account | `409 {"error":"this supplier has no seller account yet"}` — `product_id: 7` (“خشکبار سبز کرمان”) is such a row |
+| Seller token | `403 {"error":"only buyer accounts can use the buyer area"}` |
+
+There is **no** equivalent route for a buy request: a buy request carries a
+cargo, an amount and a destination but no supplier, so there is nothing to
+negotiate with and the API does not invent a counterpart. Buy requests stay
+read-only apart from publishing one.
 
 ### Seed data
 

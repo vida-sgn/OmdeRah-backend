@@ -23,6 +23,13 @@ type negotiationMessagePayload struct {
 	Body string `json:"body"`
 }
 
+// buyerNegotiationPayload is the body of POST /api/buyer/negotiations: the
+// catalogue product the caller wants to negotiate about. Every other field of
+// the thread is built from that product on the server.
+type buyerNegotiationPayload struct {
+	ProductID int64 `json:"product_id"`
+}
+
 // negotiationProposalPayload is the body of POST …/proposals; the price is
 // integer tomans per kilo, like every other amount of the tables.
 type negotiationProposalPayload struct {
@@ -42,6 +49,73 @@ func (s *server) handleBuyerNegotiations(w http.ResponseWriter, r *http.Request)
 	s.writeNegotiationList(w, r, claims.UserID, 0)
 }
 
+// handleCreateBuyerNegotiation opens a thread from one catalogue product for
+// the calling buyer: the codes continue the seed sequences, the supplier fields
+// and the base price come from the product, and the seller side is the account
+// behind the product's supplier name — a product stores the supplier as a name,
+// so it is resolved through the legal name of the seller dossiers. A supplier
+// without a seller account answers 409 instead of opening a thread no one would
+// ever read. A buy request has no supplier to talk to, so there is deliberately
+// no sibling route for it.
+func (s *server) handleCreateBuyerNegotiation(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.buyerOnly(w, r)
+	if !ok {
+		return
+	}
+
+	var payload buyerNegotiationPayload
+	if !decodeJSON(w, r, &payload) {
+		return
+	}
+
+	if payload.ProductID <= 0 {
+		writeValidation(w, map[string]string{"product_id": "is required"})
+		return
+	}
+
+	product, err := s.store.Product(r.Context(), payload.ProductID)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "product not found")
+		return
+	}
+	if err != nil {
+		log.Printf("create negotiation: load product %d: %v", payload.ProductID, err)
+		writeError(w, http.StatusInternalServerError, "could not load the product")
+		return
+	}
+
+	sellerID, err := s.store.SellerIDByLegalName(r.Context(), product.SupplierName)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusConflict, "this supplier has no seller account yet")
+		return
+	}
+	if err != nil {
+		log.Printf("create negotiation: resolve seller of %q: %v", product.SupplierName, err)
+		writeError(w, http.StatusInternalServerError, "could not resolve the supplier")
+		return
+	}
+
+	negotiation, err := s.store.CreateNegotiation(r.Context(), db.NewNegotiation{
+		BuyerID:         claims.UserID,
+		SellerID:        sellerID,
+		ProductID:       product.ID,
+		ProductTitle:    product.Title,
+		SupplierName:    product.SupplierName,
+		Location:        product.SupplierLocation,
+		BasePrice:       product.PriceFrom,
+		UnitWeightLabel: product.MinOrderLabel,
+		ImageURL:        product.ImageURL,
+		CreatedAt:       time.Now().Unix(),
+	})
+	if err != nil {
+		log.Printf("create negotiation for product %d: %v", product.ID, err)
+		writeError(w, http.StatusInternalServerError, "could not create the negotiation")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, negotiation)
+}
+
 // handleSellerNegotiations lists the same threads from the seller side; the
 // seller dashboard's bot-negotiation rows are read-only summaries of these
 // rows, so there is no separate list.
@@ -52,6 +126,23 @@ func (s *server) handleSellerNegotiations(w http.ResponseWriter, r *http.Request
 	}
 
 	s.writeNegotiationList(w, r, 0, claims.UserID)
+}
+
+// handleSellerNegotiation returns one thread of the caller with its messages,
+// its proposals, the invoice preview and the order: the same detail object the
+// buyer route answers, so the seller chat shows the history of the case.
+func (s *server) handleSellerNegotiation(w http.ResponseWriter, r *http.Request) {
+	claims, ok := s.sellerArea(w, r)
+	if !ok {
+		return
+	}
+
+	negotiation, ok := s.negotiationForSeller(w, r, claims)
+	if !ok {
+		return
+	}
+
+	s.writeNegotiationDetail(w, r, negotiation.ID)
 }
 
 // writeNegotiationList answers one page of the threads matching the query

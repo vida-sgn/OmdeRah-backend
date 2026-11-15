@@ -111,12 +111,14 @@ func run() error {
 	// the same rows from the seller side; both carry the chat, the proposals
 	// and the invoice preview.
 	mux.Handle("GET /api/buyer/negotiations", srv.authRequired(http.HandlerFunc(srv.handleBuyerNegotiations)))
+	mux.Handle("POST /api/buyer/negotiations", srv.authRequired(http.HandlerFunc(srv.handleCreateBuyerNegotiation)))
 	mux.Handle("GET /api/buyer/negotiations/{id}", srv.authRequired(http.HandlerFunc(srv.handleBuyerNegotiation)))
 	mux.Handle("GET /api/buyer/negotiations/{id}/invoice", srv.authRequired(http.HandlerFunc(srv.handleBuyerNegotiationInvoice)))
 	mux.Handle("POST /api/buyer/negotiations/{id}/messages", srv.authRequired(http.HandlerFunc(srv.handleBuyerNegotiationMessage)))
 	mux.Handle("POST /api/buyer/negotiations/{id}/proposals", srv.authRequired(http.HandlerFunc(srv.handleBuyerNegotiationProposal)))
 	mux.Handle("POST /api/buyer/negotiations/{id}/proposals/{proposalId}/accept", srv.authRequired(http.HandlerFunc(srv.handleBuyerProposalAccept)))
 	mux.Handle("GET /api/seller/negotiations", srv.authRequired(http.HandlerFunc(srv.handleSellerNegotiations)))
+	mux.Handle("GET /api/seller/negotiations/{id}", srv.authRequired(http.HandlerFunc(srv.handleSellerNegotiation)))
 	mux.Handle("POST /api/seller/negotiations/{id}/messages", srv.authRequired(http.HandlerFunc(srv.handleSellerNegotiationMessage)))
 	mux.Handle("POST /api/seller/negotiations/{id}/proposals", srv.authRequired(http.HandlerFunc(srv.handleSellerNegotiationProposal)))
 	// Seller dashboard: the seeded showcase blocks plus the live counts, and the

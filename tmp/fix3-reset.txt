@@ -1,0 +1,5 @@
+﻿server pid=17056 healthy=True
+buyer id=1 seller id=2
+new thread id=4 base=128000 seller_id=2
+seller list total=4
+seed thread 1: messages=2 proposals=1 first author=خریدار

@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strconv"
-	"strings"
 )
 
 // Order stages of the buyer dashboard, taken from the statusType values of its
@@ -340,37 +338,7 @@ func (s *Store) UpdateOrderStatus(ctx context.Context, id int64, status string) 
 func nextOrderNumber(ctx context.Context, tx *sql.Tx) (string, error) {
 	const query = `SELECT order_number FROM orders WHERE order_number LIKE ?`
 
-	rows, err := tx.QueryContext(ctx, query, orderNumberPrefix+"-%")
-	if err != nil {
-		return "", fmt.Errorf("query order numbers: %w", err)
-	}
-	defer rows.Close()
-
-	highest := 0
-	for rows.Next() {
-		var stored string
-		if err := rows.Scan(&stored); err != nil {
-			return "", fmt.Errorf("scan order number: %w", err)
-		}
-
-		suffix, found := strings.CutPrefix(stored, orderNumberPrefix+"-")
-		if !found {
-			continue
-		}
-
-		value, err := strconv.Atoi(suffix)
-		if err != nil {
-			continue
-		}
-		if value > highest {
-			highest = value
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return "", fmt.Errorf("iterate order numbers: %w", err)
-	}
-
-	return fmt.Sprintf("%s-%0*d", orderNumberPrefix, orderNumberWidth, highest+1), nil
+	return nextSeedCode(ctx, tx, query, orderNumberPrefix+"-", orderNumberWidth)
 }
 
 // scanOrder reads one row selected with orderColumns; product_id stays null
