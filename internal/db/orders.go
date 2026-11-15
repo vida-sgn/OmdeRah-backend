@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 )
 
 // Order stages of the buyer dashboard, taken from the statusType values of its
@@ -26,6 +28,15 @@ func ValidOrderStatus(status string) bool {
 	}
 }
 
+// orderNumberPrefix is the Jalali year of the seeded order numbers
+// ("1405-0842"); an order created through the API continues that sequence with
+// the next free suffix ("1405-0843").
+const orderNumberPrefix = "1405"
+
+// orderNumberWidth is the digit count of the seeded suffixes, so a new number
+// keeps their shape ("1405-0843").
+const orderNumberWidth = 4
+
 // Order is one purchase of a buyer.
 //
 // The field names follow the OrderItem type of the buyer dashboard
@@ -34,11 +45,13 @@ func ValidOrderStatus(status string) bool {
 // image_url, `quantity` becomes quantity_label, `statusType` becomes the status
 // column and the matching `statusLabel` is left to the frontend. unit_price and
 // total_price are integer tomans — the dashboard renders them with Persian
-// digits and its own "هر کیلو …" prefix.
+// digits and its own "هر کیلو …" prefix. negotiation_id links an order created
+// from an agreed thread to that negotiation; the seeded rows keep it null.
 type Order struct {
 	ID               int64  `json:"id"`
 	OrderNumber      string `json:"order_number"`
 	BuyerID          int64  `json:"buyer_id"`
+	NegotiationID    *int64 `json:"negotiation_id"`
 	ProductID        *int64 `json:"product_id"`
 	ProductTitle     string `json:"product_title"`
 	UnitPrice        int64  `json:"unit_price"`
@@ -51,13 +64,32 @@ type Order struct {
 	CreatedAt        int64  `json:"created_at"`
 }
 
-// OrderQuery holds the buyer-dashboard list filters; the handler always sets
-// BuyerID, and an empty Status keeps every stage.
+// OrderQuery holds the list filters of both dashboards: the buyer handler sets
+// BuyerID and the seller handler SupplierName, the legal name its orders carry.
+// An empty Status keeps every stage.
 type OrderQuery struct {
-	BuyerID int64
-	Status  string
-	Limit   int
-	Offset  int
+	BuyerID      int64
+	SupplierName string
+	Status       string
+	Limit        int
+	Offset       int
+}
+
+// NewOrder is one order placed from an agreed negotiation. Every money or label
+// field is copied from that thread, so the API never reprices a deal;
+// negotiation_id is what makes an order unique per thread.
+type NewOrder struct {
+	NegotiationID    int64
+	BuyerID          int64
+	ProductID        *int64
+	ProductTitle     string
+	UnitPrice        int64
+	ImageURL         string
+	SupplierName     string
+	SupplierLocation string
+	QuantityLabel    string
+	TotalPrice       int64
+	CreatedAt        int64
 }
 
 // seedOrders mirrors the ORDERS array of the buyer dashboard. The order numbers
@@ -114,7 +146,7 @@ var seedOrders = []Order{
 
 // orderColumns is shared by every read so the scan order stays in sync with the
 // SELECT.
-const orderColumns = `id, order_number, buyer_id, product_id, product_title, unit_price,
+const orderColumns = `id, order_number, buyer_id, negotiation_id, product_id, product_title, unit_price,
 	image_url, supplier_name, supplier_location, quantity_label, total_price, status, created_at`
 
 // ensureOrders inserts the seed rows that are still missing.
@@ -139,16 +171,37 @@ func ensureOrders(ctx context.Context, tx *sql.Tx, buyerID int64) error {
 	return nil
 }
 
-// conditions renders the WHERE clause of the buyer dashboard list.
+// conditions renders the WHERE clause shared by the buyer and the seller list.
 func (q OrderQuery) conditions() (string, []any) {
 	var builder queryBuilder
 
-	builder.add("buyer_id = ?", q.BuyerID)
+	if q.BuyerID > 0 {
+		builder.add("buyer_id = ?", q.BuyerID)
+	}
+	if q.SupplierName != "" {
+		builder.add("supplier_name = ?", q.SupplierName)
+	}
 	if q.Status != "" {
 		builder.add("status = ?", q.Status)
 	}
 
 	return builder.where(), builder.args
+}
+
+// NextOrderStatus returns the stage that follows status in the delivery flow
+// producing → loaded → transit → delivered. ok is false for delivered (the last
+// stage) and for an unknown value.
+func NextOrderStatus(status string) (next string, ok bool) {
+	switch status {
+	case OrderProducing:
+		return OrderLoaded, true
+	case OrderLoaded:
+		return OrderTransit, true
+	case OrderTransit:
+		return OrderDelivered, true
+	default:
+		return "", false
+	}
 }
 
 // Orders returns one page of a buyer's orders plus the unpaged total, newest
@@ -200,14 +253,136 @@ func (s *Store) Order(ctx context.Context, id int64) (Order, error) {
 	return order, nil
 }
 
+// OrderByNegotiation returns the order placed from one negotiation, or
+// ErrNotFound while that thread has none. negotiation_id is UNIQUE, so the
+// lookup can never return two rows.
+func (s *Store) OrderByNegotiation(ctx context.Context, negotiationID int64) (Order, error) {
+	query := "SELECT " + orderColumns + " FROM orders WHERE negotiation_id = ?"
+
+	order, err := scanOrder(s.conn.QueryRowContext(ctx, query, negotiationID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Order{}, ErrNotFound
+	}
+	if err != nil {
+		return Order{}, fmt.Errorf("query order of negotiation %d: %w", negotiationID, err)
+	}
+
+	return order, nil
+}
+
+// CreateOrder stores one order for an agreed negotiation. The order number
+// continues the seed sequence (1405-0842 → 1405-0843) and is read inside the
+// same transaction as the insert, so two orders never share a number.
+func (s *Store) CreateOrder(ctx context.Context, order NewOrder) (Order, error) {
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return Order{}, fmt.Errorf("begin order: %w", err)
+	}
+	defer tx.Rollback()
+
+	number, err := nextOrderNumber(ctx, tx)
+	if err != nil {
+		return Order{}, err
+	}
+
+	const insert = `
+		INSERT INTO orders (order_number, buyer_id, negotiation_id, product_id, product_title,
+			unit_price, image_url, supplier_name, supplier_location, quantity_label, total_price,
+			status, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		RETURNING id`
+
+	var id int64
+	err = tx.QueryRowContext(ctx, insert,
+		number, order.BuyerID, order.NegotiationID, order.ProductID, order.ProductTitle,
+		order.UnitPrice, order.ImageURL, order.SupplierName, order.SupplierLocation,
+		order.QuantityLabel, order.TotalPrice, OrderProducing, order.CreatedAt,
+	).Scan(&id)
+	if err != nil {
+		return Order{}, fmt.Errorf("insert order %s: %w", number, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Order{}, fmt.Errorf("commit order %s: %w", number, err)
+	}
+
+	return Order{
+		ID:               id,
+		OrderNumber:      number,
+		BuyerID:          order.BuyerID,
+		NegotiationID:    &order.NegotiationID,
+		ProductID:        order.ProductID,
+		ProductTitle:     order.ProductTitle,
+		UnitPrice:        order.UnitPrice,
+		ImageURL:         order.ImageURL,
+		SupplierName:     order.SupplierName,
+		SupplierLocation: order.SupplierLocation,
+		QuantityLabel:    order.QuantityLabel,
+		TotalPrice:       order.TotalPrice,
+		Status:           OrderProducing,
+		CreatedAt:        order.CreatedAt,
+	}, nil
+}
+
+// UpdateOrderStatus moves one order to another stage and returns the reloaded
+// row. The next-stage rule is the handler's job; the store only stores.
+func (s *Store) UpdateOrderStatus(ctx context.Context, id int64, status string) (Order, error) {
+	if _, err := s.conn.ExecContext(ctx, "UPDATE orders SET status = ? WHERE id = ?", status, id); err != nil {
+		return Order{}, fmt.Errorf("update status of order %d: %w", id, err)
+	}
+
+	return s.Order(ctx, id)
+}
+
+// nextOrderNumber returns the first free number of the seed sequence: the
+// highest stored suffix of the same Jalali year plus one, padded like the seed
+// rows ("1405-0843").
+func nextOrderNumber(ctx context.Context, tx *sql.Tx) (string, error) {
+	const query = `SELECT order_number FROM orders WHERE order_number LIKE ?`
+
+	rows, err := tx.QueryContext(ctx, query, orderNumberPrefix+"-%")
+	if err != nil {
+		return "", fmt.Errorf("query order numbers: %w", err)
+	}
+	defer rows.Close()
+
+	highest := 0
+	for rows.Next() {
+		var stored string
+		if err := rows.Scan(&stored); err != nil {
+			return "", fmt.Errorf("scan order number: %w", err)
+		}
+
+		suffix, found := strings.CutPrefix(stored, orderNumberPrefix+"-")
+		if !found {
+			continue
+		}
+
+		value, err := strconv.Atoi(suffix)
+		if err != nil {
+			continue
+		}
+		if value > highest {
+			highest = value
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("iterate order numbers: %w", err)
+	}
+
+	return fmt.Sprintf("%s-%0*d", orderNumberPrefix, orderNumberWidth, highest+1), nil
+}
+
 // scanOrder reads one row selected with orderColumns; product_id stays null
-// when an order is not linked to a catalogue row.
+// when an order is not linked to a catalogue row and negotiation_id when it was
+// not created from a negotiation.
 func scanOrder(row interface{ Scan(...any) error }) (Order, error) {
 	var order Order
 	err := row.Scan(
-		&order.ID, &order.OrderNumber, &order.BuyerID, &order.ProductID, &order.ProductTitle,
-		&order.UnitPrice, &order.ImageURL, &order.SupplierName, &order.SupplierLocation,
-		&order.QuantityLabel, &order.TotalPrice, &order.Status, &order.CreatedAt,
+		&order.ID, &order.OrderNumber, &order.BuyerID, &order.NegotiationID, &order.ProductID,
+		&order.ProductTitle, &order.UnitPrice, &order.ImageURL, &order.SupplierName,
+		&order.SupplierLocation, &order.QuantityLabel, &order.TotalPrice, &order.Status,
+		&order.CreatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

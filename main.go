@@ -102,6 +102,11 @@ func run() error {
 	mux.Handle("GET /api/buyer/requests/{id}", srv.authRequired(http.HandlerFunc(srv.handleMyBuyRequest)))
 	mux.Handle("GET /api/buyer/orders", srv.authRequired(http.HandlerFunc(srv.handleMyOrders)))
 	mux.Handle("GET /api/buyer/orders/{id}", srv.authRequired(http.HandlerFunc(srv.handleMyOrder)))
+	// Placing an order from an agreed negotiation: the seller side reads the
+	// same rows and moves them along the delivery stages.
+	mux.Handle("POST /api/buyer/orders", srv.authRequired(http.HandlerFunc(srv.handleCreateBuyerOrder)))
+	mux.Handle("GET /api/seller/orders", srv.authRequired(http.HandlerFunc(srv.handleSellerOrders)))
+	mux.Handle("PATCH /api/seller/orders/{id}", srv.authRequired(http.HandlerFunc(srv.handleSellerOrderStatus)))
 	// Negotiations: the buyer dashboard lists its threads, the seller dashboard
 	// the same rows from the seller side; both carry the chat, the proposals
 	// and the invoice preview.

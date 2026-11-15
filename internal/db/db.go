@@ -148,11 +148,14 @@ var schema = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS buy_requests_buyer_idx ON buy_requests (buyer_id, created_at)`,
 	// orders mirrors the ORDERS array of the buyer dashboard: the four delivery
-	// stages are the only statuses, and the rows stay read-only for now.
+	// stages are the only statuses. negotiation_id links an order placed from an
+	// agreed thread to that thread (UNIQUE, so a thread has at most one order);
+	// the seeded rows and databases created before this column keep NULL.
 	`CREATE TABLE IF NOT EXISTS orders (
 		id                INTEGER PRIMARY KEY,
 		order_number      TEXT    NOT NULL UNIQUE,
 		buyer_id          INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+		negotiation_id    INTEGER REFERENCES negotiations (id) ON DELETE SET NULL,
 		product_id        INTEGER REFERENCES products (id) ON DELETE SET NULL,
 		product_title     TEXT    NOT NULL,
 		unit_price        INTEGER NOT NULL DEFAULT 0,
@@ -306,6 +309,11 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 
+	// The same holds for the order link to the negotiation it was placed from.
+	if err := ensureOrderNegotiation(ctx, tx); err != nil {
+		return err
+	}
+
 	seeders := []func(context.Context, *sql.Tx) error{ensureCategories, ensureProducts, ensureSuppliers}
 	for _, seed := range seeders {
 		if err := seed(ctx, tx); err != nil {
@@ -373,6 +381,31 @@ func ensureProductOwner(ctx context.Context, tx *sql.Tx) error {
 		`CREATE INDEX IF NOT EXISTS products_created_by_idx ON products (created_by)`,
 	); err != nil {
 		return fmt.Errorf("index products.created_by: %w", err)
+	}
+
+	return nil
+}
+
+// ensureOrderNegotiation adds the nullable orders.negotiation_id column to
+// databases created before it existed and gives it its UNIQUE index, so one
+// negotiation can never own two orders. SQLite allows several NULLs under a
+// UNIQUE index, so the seeded rows keep working unchanged.
+func ensureOrderNegotiation(ctx context.Context, tx *sql.Tx) error {
+	hasColumn, err := tableHasColumn(ctx, tx, "orders", "negotiation_id")
+	if err != nil {
+		return err
+	}
+
+	if !hasColumn {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE orders ADD COLUMN negotiation_id INTEGER"); err != nil {
+			return fmt.Errorf("add orders.negotiation_id: %w", err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`CREATE UNIQUE INDEX IF NOT EXISTS orders_negotiation_idx ON orders (negotiation_id)`,
+	); err != nil {
+		return fmt.Errorf("index orders.negotiation_id: %w", err)
 	}
 
 	return nil

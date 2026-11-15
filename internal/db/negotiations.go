@@ -144,13 +144,15 @@ type NegotiationInvoice struct {
 	IssuedAt        int64  `json:"issued_at"`
 }
 
-// NegotiationDetail is one thread with its chat, its offers and its invoice
-// preview.
+// NegotiationDetail is one thread with its chat, its offers, its invoice
+// preview and — once the buyer placed one — the order that came out of the
+// agreed deal.
 type NegotiationDetail struct {
 	Negotiation
 	Messages  []NegotiationMessage  `json:"messages"`
 	Proposals []NegotiationProposal `json:"proposals"`
 	Invoice   NegotiationInvoice    `json:"invoice"`
+	Order     *Order                `json:"order"`
 }
 
 // NegotiationQuery holds the list filters. Exactly one of BuyerID and SellerID
@@ -502,8 +504,9 @@ func (s *Store) Negotiation(ctx context.Context, id int64) (Negotiation, error) 
 	return negotiation, nil
 }
 
-// NegotiationDetail loads one thread with its chat, its offers and the invoice
-// preview built from its stored money fields.
+// NegotiationDetail loads one thread with its chat, its offers, the invoice
+// preview built from its stored money fields and the order placed from it, when
+// there is one.
 func (s *Store) NegotiationDetail(ctx context.Context, id int64) (NegotiationDetail, error) {
 	negotiation, err := s.Negotiation(ctx, id)
 	if err != nil {
@@ -520,12 +523,24 @@ func (s *Store) NegotiationDetail(ctx context.Context, id int64) (NegotiationDet
 		return NegotiationDetail{}, err
 	}
 
-	return NegotiationDetail{
+	detail := NegotiationDetail{
 		Negotiation: negotiation,
 		Messages:    messages,
 		Proposals:   proposals,
 		Invoice:     negotiation.Invoice(),
-	}, nil
+	}
+
+	order, err := s.OrderByNegotiation(ctx, id)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		// The deal is agreed but no order was placed from it yet.
+	case err != nil:
+		return NegotiationDetail{}, err
+	default:
+		detail.Order = &order
+	}
+
+	return detail, nil
 }
 
 // NegotiationMessages returns the chat of one thread, oldest bubble first.

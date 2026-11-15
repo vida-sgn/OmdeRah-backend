@@ -75,6 +75,7 @@ OMDERAH_DB=./tmp/dev.db go run .
 | GET    | `/api/buyer/requests/{id}` | One of the caller's requests (owner only).             |
 | GET    | `/api/buyer/orders`  | The caller's orders, optional `?status=` filter, paged.      |
 | GET    | `/api/buyer/orders/{id}` | One of the caller's orders (owner only).                |
+| POST   | `/api/buyer/orders`  | Place the order of an agreed negotiation (buyer only) → `201`. |
 | GET    | `/api/buyer/negotiations` | The caller's negotiations, `?tab=`/`?q=` filters, paged. |
 | GET    | `/api/buyer/negotiations/{id}` | One negotiation with messages, proposals and invoice (owner only). |
 | GET    | `/api/buyer/negotiations/{id}/invoice` | The invoice preview object of one negotiation.      |
@@ -85,6 +86,8 @@ OMDERAH_DB=./tmp/dev.db go run .
 | POST   | `/api/seller/negotiations/{id}/messages` | Seller reply → `201`.                             |
 | POST   | `/api/seller/negotiations/{id}/proposals` | Seller counter-proposal → `201`.                  |
 | GET    | `/api/seller/dashboard` | Seeded KPI/chart/funnel blocks plus the caller's live counts (see below). |
+| GET    | `/api/seller/orders` | The orders of the caller's legal entity, `?status=` filter, paged. |
+| PATCH  | `/api/seller/orders/{id}` | Move one order one delivery stage forward (owner only). |
 | GET    | `/api/seller/products` | The products the caller published, paged.                   |
 | POST   | `/api/seller/products` | Publish one product for the caller's shop → `201`.         |
 | POST   | `/api/auth/send-otp` | Request a 4-digit login code (see below).                     |
@@ -113,8 +116,8 @@ formatted Persian text (`۲۳,۰۰۰ کالا`).
 ### List envelope
 
 `/api/products`, `/api/suppliers`, `/api/buy-requests`, `/api/buyer/requests`,
-`/api/buyer/orders`, `/api/buyer/negotiations`, `/api/seller/negotiations` and
-`/api/seller/products`
+`/api/buyer/orders`, `/api/buyer/negotiations`, `/api/seller/negotiations`,
+`/api/seller/products` and `/api/seller/orders`
 return:
 
 ```json
@@ -160,10 +163,12 @@ field names come from those two arrays; nothing is added:
 | `unitPrice`, `totalPrice` | `unit_price`, `total_price` | Integer tomans (`130000`, `130000000`); the dashboard's "هر کیلو … تومان" prefix and its Persian digits are presentation. |
 | `statusType`, `statusLabel` | `status` | The four ASCII stages are stored, the Persian label is the frontend's own mapping (`STATUS_BADGES`). |
 | — | `product_id` | `null`-able link to the seeded `products` row of that title. |
+| — | `negotiation_id` | `null`-able link to the negotiation the order was placed from; the seeded rows keep `null`, an order created through `POST /api/buyer/orders` carries its thread. |
 
 ```json
 {
-  "id": 1, "order_number": "1405-0842", "buyer_id": 2, "product_id": 1,
+  "id": 1, "order_number": "1405-0842", "buyer_id": 2, "negotiation_id": null,
+  "product_id": 1,
   "product_title": "برنج طارم هاشمی درجه یک", "unit_price": 130000,
   "image_url": "https://images.unsplash.com/…",
   "supplier_name": "شالیکوبی خوشه طلایی", "supplier_location": "مازندران · بابل",
@@ -202,13 +207,17 @@ $ curl -X POST http://localhost:8080/api/buyer/requests \
 
 ### Order routes
 
-Orders are **read-only** in this step: there is no status-transition endpoint
-and no order creation route (the dashboard only ever displays them).
+An order starts at the buyer's side: once a negotiation is `agreed`, the buyer
+places the order from that thread and the seller walks it along the four
+delivery stages.
 
 | Route | Behaviour |
 | ----- | --------- |
 | `GET /api/buyer/orders` | The caller's orders, newest first, paged. `?status=` keeps one stage; an unknown value answers `400`. |
 | `GET /api/buyer/orders/{id}` | One order; `404` if unknown, `403 {"error":"the order belongs to another account"}` for a foreign id. |
+| `POST /api/buyer/orders` | Places the order of one agreed negotiation → `201` with the stored order. |
+| `GET /api/seller/orders` | The orders of the caller's legal entity, newest first, paged, same `?status=` filter. |
+| `PATCH /api/seller/orders/{id}` | `{"status":"…"}` → `200` with the updated order; only one stage forward is accepted. |
 
 `status` is one of `producing`, `loaded`, `transit`, `delivered` — the
 `statusType` values of the dashboard, enforced by a `CHECK` constraint on the
@@ -220,6 +229,74 @@ $ curl -H "Authorization: Bearer $BUYER_TOKEN" \
 {"items":[{"id":4,"order_number":"1405-0821",…,"status":"delivered"},
           {"id":5,"order_number":"1405-0815",…,"status":"delivered"}],
  "total":2,"page":1,"per_page":12,"total_pages":1}
+```
+
+### Placing an order
+
+`POST /api/buyer/orders` takes one field, the thread the deal was agreed in:
+
+```console
+$ curl -X POST http://localhost:8080/api/buyer/orders \
+    -H "Authorization: Bearer $BUYER_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"negotiation_id":1}'
+{"id":6,"order_number":"1405-0843","buyer_id":2,"negotiation_id":1,"product_id":1,
+ "product_title":"برنج طارم هاشمی درجه یک","unit_price":126000,…,
+ "supplier_name":"شالیکوبی خوشه طلایی","supplier_location":"مازندران · بابل",
+ "quantity_label":"۵,۰۰۰ کیلوگرم","total_price":633000000,"status":"producing",…}
+```
+
+The server builds the whole row from the thread, so a client can never reprice a
+deal:
+
+| Order field | Source |
+| ----------- | ------ |
+| `order_number` | The next free number of the seed sequence, same shape (`1405-0842` → `1405-0843`); `UNIQUE`, so two orders never share one. |
+| `buyer_id` | The caller. |
+| `product_id`, `product_title`, `image_url` | The thread's `product_id`, `product_title`, `image_url`. |
+| `unit_price` | The thread's `last_offer_price` — the agreed price per kilo, never recomputed. |
+| `quantity_label` | The thread's `unit_weight_label`. |
+| `total_price` | The thread's `final_amount` (the invoice total). |
+| `supplier_name`, `supplier_location` | The thread's `supplier_name`, `location`. |
+| `status`, `created_at` | `producing` and the server clock. |
+
+| Case | Answer |
+| ---- | ------ |
+| Verified body | `201` with the stored order |
+| Missing/zero `negotiation_id` | `400 {"error":"validation failed","fields":{"negotiation_id":"is required"}}` |
+| Unknown thread | `404 {"error":"negotiation not found"}` |
+| Thread of another buyer | `403 {"error":"the negotiation belongs to another account"}` |
+| Thread still `negotiating`/`expired` | `409 {"error":"only an agreed negotiation can be ordered"}` |
+| Thread already ordered | `409 {"error":"an order already exists for this negotiation"}` |
+
+`negotiation_id` is `UNIQUE` on the table, so a thread can own at most one
+order; `GET /api/buyer/negotiations/{id}` carries that order back in `order`
+(`null` until it is placed), which is what the chat page reads.
+
+### Seller order routes
+
+Orders keep the supplier name denormalised, so the seller side is matched by
+name: `GET /api/seller/orders` returns the rows whose `supplier_name` equals the
+`legal_name` of the caller's supplier dossier — the same match as the
+dashboard's `total_orders` count. An account without a dossier owns no order and
+receives an empty page.
+
+`PATCH /api/seller/orders/{id}` moves one order **one stage forward**:
+`producing` → `loaded` → `transit` → `delivered`.
+
+| Target | Answer |
+| ------ | ------ |
+| The next stage | `200` with the updated order |
+| A skipped stage (`producing` → `transit`) | `409 {"error":"an order can only move to the next stage (loaded)"}` |
+| The current stage or a backwards move | `409`, same message |
+| Any status after `delivered` | `409 {"error":"the order is already delivered"}` |
+| Order of another supplier, or caller without a dossier | `403 {"error":"the order belongs to another supplier"}` |
+| Unknown id | `404 {"error":"order not found"}` |
+
+```console
+$ curl -X PATCH http://localhost:8080/api/seller/orders/6 \
+    -H "Authorization: Bearer $SELLER_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"status":"loaded"}'
+{"id":6,"order_number":"1405-0843",…,"status":"loaded",…}
 ```
 
 Every `/api/buyer/*` route sits behind `authRequired` **and** the `buyer` role:
@@ -286,20 +363,25 @@ Messages follow `MessageBubble` (`from`/`author`/`time` → `sender_role`,
                "unit_weight": "۵,۰۰۰ کیلوگرم", "bags_text": "…", "last_offer": 126000,
                "base_price": 130000, "discount_percent": "۳٪", "savings_amount": 20000000,
                "goods_total": 630000000, "shipping_cost": 3000000, "final_amount": 633000000,
-               "status": "negotiating", "status_label": "در حال مذاکره", "issued_at": 1791071400 }
+               "status": "negotiating", "status_label": "در حال مذاکره", "issued_at": 1791071400 },
+  "order": null
 }
 ```
 
 `GET /api/buyer/negotiations/{id}` returns that object; the list endpoints
-return the negotiation fields only (without `messages`/`proposals`/`invoice`),
-inside the usual list envelope.
+return the negotiation fields only (without
+`messages`/`proposals`/`invoice`/`order`), inside the usual list envelope.
+
+`order` is the order placed from that thread (see “Order routes”); it stays
+`null` until the buyer places one, so the chat page can offer “ثبت سفارش” on an
+agreed thread and show the order number and stage afterwards.
 
 ### Routes
 
 | Route | Behaviour |
 | ----- | --------- |
 | `GET /api/buyer/negotiations` | The caller's threads, newest first, paged. `?tab=active` or `?tab=archived` keeps one page tab (any other value → `400 {"error":"tab must be active or archived"}`); `?q=` matches the product title, the supplier name or the code, like the page filter. |
-| `GET /api/buyer/negotiations/{id}` | One thread with `messages` (oldest first), `proposals` (oldest first) and the `invoice` preview; `404` if unknown, `403 {"error":"the negotiation belongs to another account"}` for a foreign id. |
+| `GET /api/buyer/negotiations/{id}` | One thread with `messages` (oldest first), `proposals` (oldest first), the `invoice` preview and `order` (the order placed from it, `null` until the buyer places one); `404` if unknown, `403 {"error":"the negotiation belongs to another account"}` for a foreign id. |
 | `GET /api/buyer/negotiations/{id}/invoice` | The `invoice` object alone. Its fields are exactly the ones `InvoicePreviewModal` reads from `item`; the party blocks, the delivery terms and the payment date of the modal are frontend constants and stay there. |
 | `POST /api/buyer/negotiations/{id}/messages` | `{"body":"…"}` → `201` with the stored message. `body` is trimmed and required. |
 | `POST /api/buyer/negotiations/{id}/proposals` | `{"price":124000,"quantity_label":"۵,۰۰۰ کیلوگرم"}` → `201` with the proposal, `status: "pending"`; it also sets `last_offer_price` to that price and touches `updated_at`. No total is recomputed. |
@@ -488,11 +570,13 @@ hand-edited registration is never overwritten.
 
 ### Migration
 
-`created_by` is the only change to an existing table. SQLite has no
-`ADD COLUMN IF NOT EXISTS`, so on every start the migration inspects
-`PRAGMA table_info(products)` and adds the nullable column plus its index when
-it is missing. Existing rows keep their values and answer `"created_by": null`;
-nothing is rewritten or dropped. The three seller tables are plain
+Two columns were added to existing tables — `products.created_by` and
+`orders.negotiation_id`. SQLite has no `ADD COLUMN IF NOT EXISTS`, so on every
+start the migration inspects `PRAGMA table_info(…)` and adds the nullable column
+plus its index when it is missing (`orders.negotiation_id` gets a `UNIQUE`
+index, so one thread owns at most one order). Existing rows keep their values
+and answer `"created_by": null` / `"negotiation_id": null`; nothing is
+rewritten or dropped. The three seller tables are plain
 `CREATE TABLE IF NOT EXISTS` additions.
 
 ## Phone-OTP auth
@@ -703,7 +787,8 @@ backend/
 ├── api_suppliers.go     # /api/suppliers handlers
 ├── api_auth.go          # /api/auth handlers (OTP issue/verify, me)
 ├── api_buy_requests.go  # /api/buy-requests and /api/buyer/requests handlers, buyerOnly guard
-├── api_orders.go        # /api/buyer/orders handlers
+├── api_orders.go        # /api/buyer/orders and /api/seller/orders handlers, order placement
+│                        # from an agreed negotiation, delivery-stage transitions
 ├── api_negotiations.go  # /api/buyer/negotiations and /api/seller/negotiations handlers,
 │                        # sellerArea guard, message/proposal payloads
 ├── api_registrations.go # /api/supplier-registrations handlers, upload rules, step validation
@@ -738,9 +823,11 @@ backend/
 - `otp_codes` rows are kept as an audit trail of logins and rate-limit counters;
   there is no cleanup job yet.
 - Order numbers are the dashboard ids with Persian digits folded to ASCII
-  (`۱۴۰۵-۰۸۴۲` → `1405-0842`); they are `UNIQUE`, so a re-seed never duplicates a
-  row. Buy requests and orders are read-only for the client apart from publishing
-  a request: there is no status-transition endpoint yet.
+  (`۱۴۰۵-۰۸۴۲` → `1405-0842`) and are `UNIQUE`, so a re-seed never duplicates a
+  row. An order created through `POST /api/buyer/orders` continues that sequence
+  (`1405-0843`, …) and copies every money and label field of its negotiation, so
+  the API never reprices a deal. Buy requests stay read-only for the client apart
+  from publishing a request.
 - Negotiations are never repriced by the backend: a proposal only moves
   `last_offer_price` to the offered price, and accepting one flips the proposal
   and negotiation statuses, leaving `goods_total`, `shipping_cost`,
