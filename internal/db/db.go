@@ -1,61 +1,68 @@
 // Package db owns the SQLite database file, its schema and the seed rows that
-// back the OmdeRah marketplace categories.
+// back the OmdeRah marketplace.
 package db
 
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 
 	_ "modernc.org/sqlite" // registers the pure Go "sqlite" driver
 )
 
-// Category is a top-level marketplace category as exposed by the API.
-type Category struct {
-	ID           int64  `json:"id"`
-	Slug         string `json:"slug"`
-	Title        string `json:"title"`
-	ProductCount int64  `json:"product_count"`
-}
+// ErrNotFound is returned by the single-row lookups when nothing matches.
+var ErrNotFound = errors.New("not found")
 
 // Store wraps the SQLite connection pool.
 type Store struct {
 	conn *sql.DB
 }
 
-// seedCategory is one row of the first-run seed data.
-type seedCategory struct {
-	slug         string
-	title        string
-	productCount int64
-}
-
-// schema is applied on every start; it is idempotent.
-const schema = `
-CREATE TABLE IF NOT EXISTS categories (
-	id            INTEGER PRIMARY KEY AUTOINCREMENT,
-	slug          TEXT    NOT NULL UNIQUE,
-	title         TEXT    NOT NULL,
-	product_count INTEGER NOT NULL DEFAULT 0,
-	sort_order    INTEGER NOT NULL DEFAULT 0
-);
-`
-
-// seedCategories mirrors the eight categories rendered by the home page
-// (app/(main)/page.tsx), with the Persian product counts turned into numbers.
-var seedCategories = []seedCategory{
-	{slug: "agriculture-food", title: "کشاورزی و غذایی", productCount: 23000},
-	{slug: "electronics", title: "کالای الکترونیک", productCount: 18500},
-	{slug: "raw-materials", title: "مواد اولیه", productCount: 12400},
-	{slug: "industrial-machinery", title: "ماشین‌آلات صنعتی", productCount: 5100},
-	{slug: "construction-building", title: "ساختمان و مصالح", productCount: 7800},
-	{slug: "packaging", title: "بسته‌بندی", productCount: 4600},
-	{slug: "apparel-textile", title: "پوشاک و نساجی", productCount: 9200},
-	{slug: "other", title: "سایر دسته‌ها", productCount: 4300},
+// schema is applied on every start; every statement is idempotent.
+var schema = []string{
+	`CREATE TABLE IF NOT EXISTS categories (
+		id            INTEGER PRIMARY KEY AUTOINCREMENT,
+		slug          TEXT    NOT NULL UNIQUE,
+		title         TEXT    NOT NULL,
+		product_count INTEGER NOT NULL DEFAULT 0,
+		sort_order    INTEGER NOT NULL DEFAULT 0
+	)`,
+	`CREATE TABLE IF NOT EXISTS products (
+		id                INTEGER PRIMARY KEY,
+		title             TEXT    NOT NULL,
+		supplier_name     TEXT    NOT NULL,
+		supplier_location TEXT    NOT NULL,
+		province          TEXT    NOT NULL,
+		min_order_value   INTEGER NOT NULL DEFAULT 0,
+		min_order_label   TEXT    NOT NULL,
+		price_from        INTEGER NOT NULL DEFAULT 0,
+		unit              TEXT    NOT NULL,
+		badge             TEXT    NOT NULL DEFAULT '',
+		badge_variant     TEXT    NOT NULL DEFAULT '',
+		image_url         TEXT    NOT NULL DEFAULT '',
+		rating_value      REAL    NOT NULL DEFAULT 0,
+		ready_to_ship     INTEGER NOT NULL DEFAULT 0
+	)`,
+	`CREATE INDEX IF NOT EXISTS products_province_idx ON products (province)`,
+	`CREATE INDEX IF NOT EXISTS products_price_idx ON products (price_from)`,
+	`CREATE TABLE IF NOT EXISTS suppliers (
+		id             INTEGER PRIMARY KEY,
+		name           TEXT    NOT NULL,
+		description    TEXT    NOT NULL,
+		response_time  TEXT    NOT NULL,
+		experience     TEXT    NOT NULL,
+		products_count INTEGER NOT NULL DEFAULT 0,
+		rating         REAL    NOT NULL DEFAULT 0,
+		image_url      TEXT    NOT NULL DEFAULT '',
+		province       TEXT    NOT NULL DEFAULT '',
+		city           TEXT    NOT NULL DEFAULT ''
+	)`,
 }
 
 // Open opens (creating it when missing) the SQLite database at path, applies the
-// schema and seeds the category rows on first run.
+// schema and seeds the table rows on first run.
 func Open(path string) (*Store, error) {
 	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", path)
 
@@ -81,35 +88,7 @@ func (s *Store) Close() error {
 	return s.conn.Close()
 }
 
-// Categories returns every category in display order.
-func (s *Store) Categories(ctx context.Context) ([]Category, error) {
-	const query = `
-		SELECT id, slug, title, product_count
-		FROM categories
-		ORDER BY sort_order, id`
-
-	rows, err := s.conn.QueryContext(ctx, query)
-	if err != nil {
-		return nil, fmt.Errorf("query categories: %w", err)
-	}
-	defer rows.Close()
-
-	categories := make([]Category, 0, len(seedCategories))
-	for rows.Next() {
-		var category Category
-		if err := rows.Scan(&category.ID, &category.Slug, &category.Title, &category.ProductCount); err != nil {
-			return nil, fmt.Errorf("scan category: %w", err)
-		}
-		categories = append(categories, category)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate categories: %w", err)
-	}
-
-	return categories, nil
-}
-
-// migrate creates the schema and inserts the seed rows that are still missing.
+// migrate creates the schema and runs the seeders, all in one transaction.
 func (s *Store) migrate(ctx context.Context) error {
 	tx, err := s.conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -117,19 +96,16 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, schema); err != nil {
-		return fmt.Errorf("create categories table: %w", err)
+	for _, statement := range schema {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("apply schema: %w", err)
+		}
 	}
 
-	const insert = `
-		INSERT INTO categories (slug, title, product_count, sort_order)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT (slug) DO NOTHING`
-
-	for order, category := range seedCategories {
-		_, err := tx.ExecContext(ctx, insert, category.slug, category.title, category.productCount, order)
-		if err != nil {
-			return fmt.Errorf("seed category %q: %w", category.slug, err)
+	seeders := []func(context.Context, *sql.Tx) error{ensureCategories, ensureProducts, ensureSuppliers}
+	for _, seed := range seeders {
+		if err := seed(ctx, tx); err != nil {
+			return err
 		}
 	}
 
@@ -138,4 +114,33 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// queryBuilder accumulates the WHERE clauses shared by the list endpoints.
+type queryBuilder struct {
+	clauses []string
+	args    []any
+}
+
+// add appends one clause with its arguments.
+func (b *queryBuilder) add(clause string, args ...any) {
+	b.clauses = append(b.clauses, clause)
+	b.args = append(b.args, args...)
+}
+
+// where renders the clauses as a WHERE statement, or "" when nothing was added.
+func (b *queryBuilder) where() string {
+	if len(b.clauses) == 0 {
+		return ""
+	}
+
+	return " WHERE " + strings.Join(b.clauses, " AND ")
+}
+
+// page returns the SQL arguments followed by the LIMIT and OFFSET values.
+func (b *queryBuilder) page(limit, offset int) []any {
+	args := make([]any, 0, len(b.args)+2)
+	args = append(args, b.args...)
+
+	return append(args, limit, offset)
 }

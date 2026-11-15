@@ -1,0 +1,269 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// Product is a wholesale product as exposed by the API.
+//
+// The supplier is denormalised onto the row (name + location) because the
+// catalogue is a fixed seed; the suppliers table exists for the supplier
+// endpoints.
+type Product struct {
+	ID               int64   `json:"id"`
+	Title            string  `json:"title"`
+	SupplierName     string  `json:"supplier_name"`
+	SupplierLocation string  `json:"supplier_location"`
+	Province         string  `json:"province"`
+	MinOrderValue    int64   `json:"min_order_value"`
+	MinOrderLabel    string  `json:"min_order_label"`
+	PriceFrom        int64   `json:"price_from"`
+	Unit             string  `json:"unit"`
+	Badge            string  `json:"badge"`
+	BadgeVariant     string  `json:"badge_variant"`
+	ImageURL         string  `json:"image_url"`
+	RatingValue      float64 `json:"rating_value"`
+	ReadyToShip      bool    `json:"ready_to_ship"`
+}
+
+// ProductQuery holds the supported list filters; the zero value means "no
+// filter" and the sort key falls back to "relevant".
+type ProductQuery struct {
+	Search      string
+	Province    string
+	MinPrice    int64
+	MaxPrice    int64
+	MinOrder    int64
+	ReadyToShip bool
+	Sort        string
+	Limit       int
+	Offset      int
+}
+
+// Sort keys accepted by the products endpoint, mapped to fixed ORDER BY
+// fragments so that user input never reaches the SQL string.
+var productSorts = map[string]string{
+	"relevant":  "id ASC",
+	"cheapest":  "price_from ASC, id ASC",
+	"expensive": "price_from DESC, id ASC",
+	"rating":    "rating_value DESC, id ASC",
+}
+
+// productColumns is shared by the list and single-row queries so the scan order
+// stays in sync with the SELECT.
+const productColumns = `id, title, supplier_name, supplier_location, province,
+	min_order_value, min_order_label, price_from, unit, badge, badge_variant,
+	image_url, rating_value, ready_to_ship`
+
+// seedProducts merges both frontend arrays, de-duplicated by id.
+//
+// ids 1-6 come from components/search/SearchResults.tsx (the fuller rows, with
+// province/rating/minOrderValue/minPrice/readyToShip). ids 7-9 are the products
+// that only exist on the home page (app/(main)/page.tsx); they keep their data
+// but continue the id sequence, because ids 2-4 of that array describe
+// different products than ids 2-4 of the search array.
+var seedProducts = []Product{
+	{
+		ID: 1, Title: "برنج طارم هاشمی درجه یک",
+		SupplierName: "شالیکوبی خوشه طلایی", SupplierLocation: "مازندران · بابل", Province: "مازندران",
+		MinOrderValue: 500, MinOrderLabel: "۵۰۰ کیلوگرم", PriceFrom: 128000, Unit: "تومان / کیلوگرم",
+		Badge: "آماده ارسال · ۲ روزه", BadgeVariant: "success", RatingValue: 4.9, ReadyToShip: true,
+		ImageURL: "https://images.unsplash.com/photo-1586201375761-83865001e31c?auto=format&fit=crop&w=600&q=80",
+	},
+	{
+		ID: 2, Title: "برنج صدری دم‌سیاه گیلان",
+		SupplierName: "بازرگانی برنج شمال", SupplierLocation: "گیلان · رشت", Province: "گیلان",
+		MinOrderValue: 300, MinOrderLabel: "۳۰۰ کیلوگرم", PriceFrom: 158000, Unit: "تومان / کیلوگرم",
+		Badge: "آماده ارسال · ۳ روزه", BadgeVariant: "success", RatingValue: 4.8, ReadyToShip: true,
+		ImageURL: "https://images.unsplash.com/photo-1536304993881-ff6e9eefa2a6?auto=format&fit=crop&w=600&q=80",
+	},
+	{
+		ID: 3, Title: "برنج فجر سورت‌شده",
+		SupplierName: "تعاونی شالیکاران خزر", SupplierLocation: "مازندران · آمل", Province: "مازندران",
+		MinOrderValue: 500, MinOrderLabel: "۵۰۰ کیلوگرم", PriceFrom: 95000, Unit: "تومان / کیلوگرم",
+		Badge: "آماده ارسال · ۲ روزه", BadgeVariant: "success", RatingValue: 4.7, ReadyToShip: true,
+		ImageURL: "https://images.unsplash.com/photo-1516684732162-798a0062be99?auto=format&fit=crop&w=600&q=80",
+	},
+	{
+		ID: 4, Title: "برنج شیرودی ممتاز",
+		SupplierName: "شالیکوبی دانه سفید", SupplierLocation: "مازندران · تنکابن", Province: "مازندران",
+		MinOrderValue: 200, MinOrderLabel: "۲۰۰ کیلوگرم", PriceFrom: 88000, Unit: "تومان / کیلوگرم",
+		Badge: "آماده ارسال · ۱ روزه", BadgeVariant: "success", RatingValue: 4.6, ReadyToShip: true,
+		ImageURL: "https://images.unsplash.com/photo-1613728913293-c99bb00ef39c?auto=format&fit=crop&w=600&q=80",
+	},
+	{
+		ID: 5, Title: "برنج طارم محلی معطر",
+		SupplierName: "بازرگانی کشت سبز", SupplierLocation: "گیلان · لاهیجان", Province: "گیلان",
+		MinOrderValue: 100, MinOrderLabel: "۱۰۰ کیلوگرم", PriceFrom: 140000, Unit: "تومان / کیلوگرم",
+		Badge: "آماده ارسال · ۲ روزه", BadgeVariant: "success", RatingValue: 4.8, ReadyToShip: true,
+		ImageURL: "https://images.unsplash.com/photo-1586201375761-83865001e31c?auto=format&fit=crop&w=600&q=80",
+	},
+	{
+		ID: 6, Title: "برنج نیم‌دانه هاشمی",
+		SupplierName: "عمده‌فروشی دانه سبز", SupplierLocation: "تهران · بازار مولوی", Province: "تهران",
+		MinOrderValue: 100, MinOrderLabel: "۱۰۰ کیلوگرم", PriceFrom: 80000, Unit: "تومان / کیلوگرم",
+		Badge: "آماده ارسال · امروز", BadgeVariant: "success", RatingValue: 4.7, ReadyToShip: true,
+		ImageURL: "https://images.unsplash.com/photo-1516684732162-798a0062be99?auto=format&fit=crop&w=600&q=80",
+	},
+	{
+		// Home page id 1 is the same product as id 1 above, so it is folded into
+		// that row instead of being inserted twice.
+		ID: 7, Title: "پسته اکبری صادراتی",
+		SupplierName: "خشکبار سبز کرمان", SupplierLocation: "کرمان", Province: "کرمان",
+		MinOrderValue: 100, MinOrderLabel: "۱۰۰ کیلوگرم", PriceFrom: 840000, Unit: "تومان / کیلوگرم",
+		Badge: "کیفیت صادراتی", BadgeVariant: "success",
+		ImageURL: "https://images.unsplash.com/photo-1615485290382-441e4d049cb5?auto=format&fit=crop&w=600&q=80",
+	},
+	{
+		ID: 8, Title: "لپ‌تاپ لنوو ThinkBook 15",
+		SupplierName: "تجارت دیجیتال آریا", SupplierLocation: "تهران", Province: "تهران",
+		MinOrderValue: 10, MinOrderLabel: "۱۰ دستگاه", PriceFrom: 32500000, Unit: "تومان / دستگاه",
+		Badge: "قیمت همکاری", BadgeVariant: "info",
+		ImageURL: "https://images.unsplash.com/photo-1496181133206-80ce9b88a853?auto=format&fit=crop&w=600&q=80",
+	},
+	{
+		ID: 9, Title: "گرانول پلی‌اتیلن بادی HDPE",
+		SupplierName: "پترو پلیمر پارس", SupplierLocation: "تهران", Province: "تهران",
+		// "۱ تن" is stored as 1000 so it stays comparable with the kg-based
+		// min_order filter used by the search page.
+		MinOrderValue: 1000, MinOrderLabel: "۱ تن", PriceFrom: 68000, Unit: "تومان / کیلوگرم",
+		Badge: "آماده ارسال", BadgeVariant: "success", ReadyToShip: true,
+		ImageURL: "https://images.unsplash.com/photo-1587293852726-70cdb56c2866?auto=format&fit=crop&w=600&q=80",
+	},
+}
+
+// ensureProducts inserts the seed rows that are still missing.
+func ensureProducts(ctx context.Context, tx *sql.Tx) error {
+	const insert = `
+		INSERT INTO products (id, title, supplier_name, supplier_location, province,
+			min_order_value, min_order_label, price_from, unit, badge, badge_variant,
+			image_url, rating_value, ready_to_ship)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (id) DO NOTHING`
+
+	for _, product := range seedProducts {
+		_, err := tx.ExecContext(ctx, insert,
+			product.ID, product.Title, product.SupplierName, product.SupplierLocation, product.Province,
+			product.MinOrderValue, product.MinOrderLabel, product.PriceFrom, product.Unit, product.Badge,
+			product.BadgeVariant, product.ImageURL, product.RatingValue, product.ReadyToShip,
+		)
+		if err != nil {
+			return fmt.Errorf("seed product %d: %w", product.ID, err)
+		}
+	}
+
+	return nil
+}
+
+// conditions renders the WHERE clause for the query filters.
+func (q ProductQuery) conditions() (string, []any) {
+	var builder queryBuilder
+
+	if q.Search != "" {
+		// Matches the frontend's matchesQuery: title, supplier name or province.
+		pattern := "%" + escapeLike(q.Search) + "%"
+		builder.add(
+			`(title LIKE ? ESCAPE '\' OR supplier_name LIKE ? ESCAPE '\' OR province LIKE ? ESCAPE '\')`,
+			pattern, pattern, pattern,
+		)
+	}
+	if q.Province != "" {
+		builder.add("province = ?", q.Province)
+	}
+	if q.MinPrice > 0 {
+		builder.add("price_from >= ?", q.MinPrice)
+	}
+	if q.MaxPrice > 0 {
+		builder.add("price_from <= ?", q.MaxPrice)
+	}
+	if q.MinOrder > 0 {
+		builder.add("min_order_value <= ?", q.MinOrder)
+	}
+	if q.ReadyToShip {
+		builder.add("ready_to_ship = 1")
+	}
+
+	return builder.where(), builder.args
+}
+
+// Products returns one page of matching products plus the unpaged total.
+func (s *Store) Products(ctx context.Context, q ProductQuery) ([]Product, int, error) {
+	where, args := q.conditions()
+
+	var total int
+	if err := s.conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM products"+where, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count products: %w", err)
+	}
+
+	orderBy, ok := productSorts[q.Sort]
+	if !ok {
+		orderBy = productSorts["relevant"]
+	}
+
+	query := "SELECT " + productColumns + " FROM products" + where + " ORDER BY " + orderBy + " LIMIT ? OFFSET ?"
+
+	builder := queryBuilder{args: args}
+	rows, err := s.conn.QueryContext(ctx, query, builder.page(q.Limit, q.Offset)...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("query products: %w", err)
+	}
+	defer rows.Close()
+
+	products := make([]Product, 0, q.Limit)
+	for rows.Next() {
+		product, err := scanProduct(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		products = append(products, product)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate products: %w", err)
+	}
+
+	return products, total, nil
+}
+
+// Product returns a single product, or ErrNotFound when the id is unknown.
+func (s *Store) Product(ctx context.Context, id int64) (Product, error) {
+	query := "SELECT " + productColumns + " FROM products WHERE id = ?"
+
+	product, err := scanProduct(s.conn.QueryRowContext(ctx, query, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Product{}, ErrNotFound
+	}
+	if err != nil {
+		return Product{}, fmt.Errorf("query product %d: %w", id, err)
+	}
+
+	return product, nil
+}
+
+// scanProduct reads one row selected with productColumns.
+func scanProduct(row interface{ Scan(...any) error }) (Product, error) {
+	var product Product
+	err := row.Scan(
+		&product.ID, &product.Title, &product.SupplierName, &product.SupplierLocation, &product.Province,
+		&product.MinOrderValue, &product.MinOrderLabel, &product.PriceFrom, &product.Unit, &product.Badge,
+		&product.BadgeVariant, &product.ImageURL, &product.RatingValue, &product.ReadyToShip,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Product{}, err
+		}
+		return Product{}, fmt.Errorf("scan product: %w", err)
+	}
+
+	return product, nil
+}
+
+// escapeLike neutralises the LIKE wildcards in user input.
+func escapeLike(value string) string {
+	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+	return replacer.Replace(value)
+}

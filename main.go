@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -26,6 +28,11 @@ const (
 	defaultDatabasePath = "omderah.db"
 	// allowedOrigin is the Next.js dev server.
 	allowedOrigin = "http://localhost:3000"
+
+	// defaultPerPage matches the page size of the search page; maxPerPage caps
+	// the page size a client may ask for.
+	defaultPerPage = 12
+	maxPerPage     = 100
 
 	shutdownGracePeriod = 5 * time.Second
 )
@@ -58,6 +65,10 @@ func run() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", srv.handleHealth)
 	mux.HandleFunc("GET /api/categories", srv.handleCategories)
+	mux.HandleFunc("GET /api/products", srv.handleProducts)
+	mux.HandleFunc("GET /api/products/{id}", srv.handleProduct)
+	mux.HandleFunc("GET /api/suppliers", srv.handleSuppliers)
+	mux.HandleFunc("GET /api/suppliers/{id}", srv.handleSupplier)
 
 	httpServer := &http.Server{
 		Addr:              listenAddr,
@@ -146,5 +157,78 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 	if err := encoder.Encode(payload); err != nil {
 		log.Printf("write response: %v", err)
+	}
+}
+
+// writeError reports a failure as {"error": "..."} instead of a bare status.
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
+
+// listResponse is the pagination envelope shared by the list endpoints.
+type listResponse struct {
+	Items      any `json:"items"`
+	Total      int `json:"total"`
+	Page       int `json:"page"`
+	PerPage    int `json:"per_page"`
+	TotalPages int `json:"total_pages"`
+}
+
+// writeList wraps a page of items in the listResponse envelope.
+func writeList(w http.ResponseWriter, items any, total, page, perPage int) {
+	totalPages := 0
+	if total > 0 && perPage > 0 {
+		totalPages = (total + perPage - 1) / perPage
+	}
+
+	writeJSON(w, http.StatusOK, listResponse{
+		Items:      items,
+		Total:      total,
+		Page:       page,
+		PerPage:    perPage,
+		TotalPages: totalPages,
+	})
+}
+
+// pagination reads page/per_page, clamping them to sane values.
+func pagination(r *http.Request) (page, perPage int) {
+	page, perPage = 1, defaultPerPage
+
+	if value, ok := intParam(r, "page"); ok && value > 0 {
+		page = int(value)
+	}
+	if value, ok := intParam(r, "per_page"); ok && value > 0 {
+		perPage = int(value)
+	}
+	if perPage > maxPerPage {
+		perPage = maxPerPage
+	}
+
+	return page, perPage
+}
+
+// intParam reads a non-negative integer query parameter. ok is false when the
+// parameter is absent or not a number, which lets callers treat it as unset.
+func intParam(r *http.Request, name string) (value int64, ok bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return 0, false
+	}
+
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || value < 0 {
+		return 0, false
+	}
+
+	return value, true
+}
+
+// boolParam reads a flag query parameter; anything unrecognised is false.
+func boolParam(r *http.Request, name string) bool {
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get(name))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
 	}
 }
