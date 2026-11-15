@@ -16,7 +16,7 @@ go run .
 The server listens on **http://localhost:8080**.
 
 On the first start it creates `backend/omderah.db` (gitignored, kept as a local file)
-and seeds eight tables from the frontend data:
+and seeds the tables below from the frontend data:
 
 | Table                   | Rows | Source                                                                        |
 | ----------------------- | ---- | ----------------------------------------------------------------------------- |
@@ -28,6 +28,10 @@ and seeds eight tables from the frontend data:
 | `negotiations`          | 3    | `app/(dashboard)/buyer/negotiations/page.tsx` (`NEGOTIATIONS`)                 |
 | `negotiation_messages`  | 5    | `app/(main)/chat/page.tsx` (first thread) + one opening message per thread      |
 | `negotiation_proposals` | 3    | one price proposal per thread (`components/chat/ProposalCard.tsx` example)      |
+| `seller_stats`          | 4    | `app/(dashboard)/seller/dashboard/page.tsx` (the four `StatCard`s)             |
+| `seller_chart_points`   | 5    | the same page's `CHART_POINTS`                                                  |
+| `seller_funnel`         | 3    | the same page's `FUNNEL`                                                        |
+| `supplier_registrations` | 1   | submitted dossier of the seed dev seller (see “Seller dashboard”)               |
 
 Every seeder uses `INSERT … ON CONFLICT DO NOTHING`, so later starts are
 no-ops — existing rows (including hand-edited ones) are left untouched. Apart
@@ -41,7 +45,7 @@ seeder when they are missing:
 | Phone       | Role     | Purpose                                                                                  |
 | ----------- | -------- | ---------------------------------------------------------------------------------------- |
 | `9120000000`| `buyer`  | Owner of the seeded `buy_requests`, `orders` and `negotiations` rows.                     |
-| `9121111111`| `seller` | Seller side (`seller_id`) of the seeded `negotiations`; `GET /api/seller/negotiations`.    |
+| `9121111111`| `seller` | Seller side (`seller_id`) of the seeded `negotiations`; `GET /api/seller/negotiations`. Also owns the seeded submitted supplier dossier, so the seller dashboard and `POST /api/seller/products` work right away. |
 
 Log in with `09120000000` (the code still comes back as `dev_code`) and the
 buyer endpoints return those rows; every other account starts with an empty
@@ -80,6 +84,9 @@ OMDERAH_DB=./tmp/dev.db go run .
 | GET    | `/api/seller/negotiations` | The same negotiations from the seller side, paged.         |
 | POST   | `/api/seller/negotiations/{id}/messages` | Seller reply → `201`.                             |
 | POST   | `/api/seller/negotiations/{id}/proposals` | Seller counter-proposal → `201`.                  |
+| GET    | `/api/seller/dashboard` | Seeded KPI/chart/funnel blocks plus the caller's live counts (see below). |
+| GET    | `/api/seller/products` | The products the caller published, paged.                   |
+| POST   | `/api/seller/products` | Publish one product for the caller's shop → `201`.         |
 | POST   | `/api/auth/send-otp` | Request a 4-digit login code (see below).                     |
 | POST   | `/api/auth/verify-otp` | Exchange a code for a JWT.                                 |
 | GET    | `/api/auth/me`       | Caller account from the bearer token; `401` without one.       |
@@ -106,7 +113,8 @@ formatted Persian text (`۲۳,۰۰۰ کالا`).
 ### List envelope
 
 `/api/products`, `/api/suppliers`, `/api/buy-requests`, `/api/buyer/requests`,
-`/api/buyer/orders`, `/api/buyer/negotiations` and `/api/seller/negotiations`
+`/api/buyer/orders`, `/api/buyer/negotiations`, `/api/seller/negotiations` and
+`/api/seller/products`
 return:
 
 ```json
@@ -341,6 +349,152 @@ Both areas share the guard rules of the rest of the dashboard: no token →
 `403 {"error":"only seller accounts can use the seller area"}`, a seller token on
 `/api/buyer/*` → `403 {"error":"only buyer accounts can use the buyer area"}`.
 
+## Seller dashboard
+
+The seller dashboard (`app/(dashboard)/seller/dashboard/page.tsx`) mixes two
+kinds of data and the backend keeps them apart:
+
+- **Showcase blocks** — the four `StatCard`s, `CHART_POINTS` and `FUNNEL`. Those
+  figures come from **Torob traffic and the bot negotiation history** over a
+  Jalali window (۱ تا ۱۳ مهر ۱۴۰۵); the page itself warns that every number is a
+  sample. The backend can not derive them from `negotiations`, `orders` or
+  `products`, so they are **seeded verbatim** from that page and returned
+  unchanged — they never move when a negotiation, an order or a product changes.
+- **Live counts** — computed from SQLite on every request.
+
+| Table | Columns | Source |
+| ----- | ------- | ------ |
+| `seller_stats` | `key` (`UNIQUE`), `label`, `value`, `unit`, `delta`, `footnote` | the four `StatCard`s, one row each |
+| `seller_chart_points` | `day` (`UNIQUE`), `x`, `mehr_y`, `shahrivar_y`, `mehr_ton`, `shahrivar_ton`, `growth` | `CHART_POINTS` |
+| `seller_funnel` | `label` (`UNIQUE`), `value`, `width` | `FUNNEL` |
+
+The values are stored the way the page prints them (`۳٫۸۴`, `۱۲۸,۴۵۰`,
+`+۱۶٫۶٪`), Persian digits and separators included; nothing is parsed into a
+number on the way in or out. The KPI order is the card order of the page (the
+table has no sort column, so the seed insert order is kept), the chart points
+run from day ۱ to day ۱۳ (`x` descending) and the funnel from the widest bar
+down — the order the page renders.
+
+### `GET /api/seller/dashboard`
+
+Seller only, behind `sellerArea`: no token answers `401`, a buyer token answers
+`403 {"error":"only seller accounts can use the seller area"}`. The answer is
+the three seeded blocks plus the caller's live counts:
+
+```json
+{
+  "stats": [
+    {"key": "gross_sales", "label": "فروش ناخالص عمده", "value": "۳٫۸۴",
+     "unit": "میلیارد تومان", "delta": "۱۶٫۴٪ افزایش",
+     "footnote": "پیش از کسر کارمزد و مرجوعی"},
+    {"key": "bot_deals", "label": "معاملات نهایی‌شده با ربات", "value": "۴۸",
+     "unit": "معامله با ربات هوش مصنوعی", "delta": "۲۳٫۱٪ افزایش",
+     "footnote": "از مجموع ۷۲ معامله"},
+    {"key": "torob_views", "label": "نمایش کالا در ترب", "value": "۱۲۸,۴۵۰",
+     "unit": "نمایش در مقایسه‌گر قیمت", "delta": "۱۲٫۸٪ افزایش",
+     "footnote": "۳,۸۲۰ ورود به فروشگاه"},
+    {"key": "quote_conversion", "label": "نرخ تبدیل استعلام به معامله", "value": "۸٫۴٪",
+     "unit": "از استعلام‌های واجد شرایط", "delta": "۱٫۱ واحد درصد افزایش",
+     "footnote": "۷٫۳٪ در بازه مشابه"}
+  ],
+  "chart": [
+    {"day": "۱", "x": 640, "mehr_y": 162, "shahrivar_y": 162, "mehr_ton": "۲٫۱", "shahrivar_ton": "۱٫۸", "growth": "+۱۶٫۶٪"},
+    {"day": "۴", "x": 495, "mehr_y": 142, "shahrivar_y": 148, "mehr_ton": "۸٫۴", "shahrivar_ton": "۷٫۲", "growth": "+۱۶٫۷٪"},
+    {"day": "۷", "x": 345, "mehr_y": 112, "shahrivar_y": 122, "mehr_ton": "۱۲٫۱", "shahrivar_ton": "۱۰٫۷", "growth": "+۱۳٫۱٪"},
+    {"day": "۱۰", "x": 195, "mehr_y": 78, "shahrivar_y": 96, "mehr_ton": "۲۱٫۵", "shahrivar_ton": "۱۸٫۴", "growth": "+۱۶٫۸٪"},
+    {"day": "۱۳", "x": 45, "mehr_y": 42, "shahrivar_y": 60, "mehr_ton": "۲۹٫۸", "shahrivar_ton": "۲۵٫۶", "growth": "+۱۶٫۴٪"}
+  ],
+  "funnel": [
+    {"label": "ورود از ترب", "value": "۳,۸۲۰", "width": 100},
+    {"label": "استعلام واجد شرایط", "value": "۸۵۶", "width": 62},
+    {"label": "معامله نهایی", "value": "۷۲", "width": 24}
+  ],
+  "open_negotiations": 2,
+  "total_products": 0,
+  "total_orders": 1
+}
+```
+
+| Live count | Meaning |
+| ---------- | ------- |
+| `open_negotiations` | `negotiations` of the caller with `status = "negotiating"` (the seeded seller holds 2: `NEGO-1405-01` and `NEGO-1405-03`). |
+| `total_products` | `products` rows whose `created_by` is the caller. |
+| `total_orders` | `orders` whose `supplier_name` equals the `legal_name` of the caller's supplier registration; `0` when the account has no dossier. Orders only keep the supplier name, so the match is by name. |
+
+### Seller products
+
+`products` gained a nullable `created_by` column: the nine seeded catalogue rows
+keep `NULL`, every product published through the API carries the seller's user
+id.
+
+| Route | Behaviour |
+| ----- | --------- |
+| `GET /api/seller/products` | The caller's products (`created_by` = caller), newest first, paged like the other lists. |
+| `POST /api/seller/products` | Publishes one product → `201` with the stored row. |
+
+The publish modal (`افزودن کالای عمده جدید`) only has three inputs — نام کالای
+عمده، حداقل سفارش (کیلوگرم)، قیمت پایه هر کیلو (تومان) — so those are the required
+fields; the rest of the body is optional:
+
+| Field | Rule |
+| ----- | ---- |
+| `title` | required (نام کالای عمده) |
+| `min_order_value` | required, positive, in kg (حداقل سفارش) |
+| `price_from` | required, positive, tomans per kg (قیمت پایه هر کیلو) |
+| `unit` | optional, defaults to `تومان / کیلوگرم` |
+| `badge`, `image_url` | optional display fields of the catalogue rows |
+| `category` | accepted but **not stored**: the `products` table has no category column, like the `category` filter of `GET /api/products` |
+
+The supplier block never comes from the request: `supplier_name` is the
+`legal_name` of the caller's dossier, `supplier_location` its `province · city`
+and `province` its province. `min_order_label` is built from the min order
+(`500` → `۵۰۰ کیلوگرم`), `rating_value` starts at `0` and `ready_to_ship` at
+`false`. Publishing needs a dossier in **any** status — a bare draft is enough,
+but an account without one answers `422`.
+
+| Case | Answer |
+| ---- | ------ |
+| Verified body | `201` with the stored product |
+| Missing/blank title, non-positive order or price | `400 {"error":"validation failed","fields":{"<field>":"<reason>"}}` |
+| Buyer token | `403 {"error":"only seller accounts can use the seller area"}` |
+| No supplier dossier | `422 {"error":"complete your supplier registration first"}` |
+
+```console
+$ curl -X POST http://localhost:8080/api/seller/products \
+    -H "Authorization: Bearer $SELLER_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"title":"برنج طارم استخوانی ممتاز","min_order_value":500,"price_from":128000}'
+{"id":10,"title":"برنج طارم استخوانی ممتاز","supplier_name":"شالیکوبی خوشه طلایی",
+ "supplier_location":"مازندران · بابل","province":"مازندران","min_order_value":500,
+ "min_order_label":"۵۰۰ کیلوگرم","price_from":128000,"unit":"تومان / کیلوگرم",
+ "badge":"","badge_variant":"","image_url":"","rating_value":0,
+ "ready_to_ship":false,"created_by":2}
+
+$ curl -H "Authorization: Bearer $SELLER_TOKEN" \
+    http://localhost:8080/api/seller/products
+{"items":[{"id":10,"title":"برنج طارم استخوانی ممتاز",…,"created_by":2}],
+ "total":1,"page":1,"per_page":12,"total_pages":1}
+```
+
+### Seeded supplier dossier
+
+The seed seller (`09121111111`) also owns a **submitted** dossier, so the
+products flow is testable without walking the wizard: legal name
+`شالیکوبی خوشه طلایی`, representative `حسین رضایی` and the location
+`مازندران · بابل` come from the seeded negotiation, the remaining required
+digit fields are filled with seed values of the right shape (11-digit national
+id, 12-digit economic code, 10-digit postal code, …). The seeder only inserts
+the dossier when the account has none (`user_id` is `UNIQUE`), so a
+hand-edited registration is never overwritten.
+
+### Migration
+
+`created_by` is the only change to an existing table. SQLite has no
+`ADD COLUMN IF NOT EXISTS`, so on every start the migration inspects
+`PRAGMA table_info(products)` and adds the nullable column plus its index when
+it is missing. Existing rows keep their values and answer `"created_by": null`;
+nothing is rewritten or dropped. The three seller tables are plain
+`CREATE TABLE IF NOT EXISTS` additions.
+
 ## Phone-OTP auth
 
 Login is passwordless: the phone number is the identity, a 4-digit code proves
@@ -553,10 +707,12 @@ backend/
 ├── api_negotiations.go  # /api/buyer/negotiations and /api/seller/negotiations handlers,
 │                        # sellerArea guard, message/proposal payloads
 ├── api_registrations.go # /api/supplier-registrations handlers, upload rules, step validation
+├── api_seller.go        # /api/seller/dashboard and /api/seller/products handlers
 ├── internal/auth/       # phone normalisation, role check, JWT issue/verify
 ├── internal/db/db.go    # SQLite connection, schema, migration runner
 ├── internal/db/*.go     # categories.go / products.go / suppliers.go / auth.go /
-│                        # registrations.go / buy_requests.go / orders.go / negotiations.go
+│                        # registrations.go / buy_requests.go / orders.go / negotiations.go /
+│                        # seller.go
 ├── uploads/             # registration documents (gitignored, created on start)
 ├── omderah.db           # created on first run (gitignored)
 └── go.mod
@@ -589,3 +745,14 @@ backend/
   `last_offer_price` to the offered price, and accepting one flips the proposal
   and negotiation statuses, leaving `goods_total`, `shipping_cost`,
   `final_amount` and `savings_amount` exactly as stored.
+- The seller dashboard's KPI cards, chart points and funnel steps are demo data
+  seeded from `app/(dashboard)/seller/dashboard/page.tsx`. They are not
+  aggregates: they describe Torob traffic and the bot negotiation history, which
+  the backend can not observe, so they stay fixed. Only `open_negotiations`,
+  `total_products` and `total_orders` of that response are computed.
+- Products published through `POST /api/seller/products` are linked to their
+  seller with `created_by`; the seeded catalogue keeps `created_by: null`, so a
+  seller list only ever shows what that account published.
+- The seller area's `GET /api/seller/products` list (`created_by`) and the
+  dashboard's `total_orders` count (supplier name match) come from different
+  keys, because orders never store a seller id.

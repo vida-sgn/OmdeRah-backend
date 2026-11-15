@@ -28,6 +28,26 @@ type Product struct {
 	ImageURL         string  `json:"image_url"`
 	RatingValue      float64 `json:"rating_value"`
 	ReadyToShip      bool    `json:"ready_to_ship"`
+	// CreatedBy is the seller account that published the product through
+	// POST /api/seller/products; the seeded catalogue rows leave it null.
+	CreatedBy *int64 `json:"created_by"`
+}
+
+// NewProduct is the row POST /api/seller/products writes. The supplier fields
+// come from the caller's supplier registration and the mutable display fields
+// from the request body.
+type NewProduct struct {
+	Title            string
+	SupplierName     string
+	SupplierLocation string
+	Province         string
+	MinOrderValue    int64
+	MinOrderLabel    string
+	PriceFrom        int64
+	Unit             string
+	Badge            string
+	ImageURL         string
+	CreatedBy        int64
 }
 
 // ProductQuery holds the supported list filters; the zero value means "no
@@ -57,7 +77,7 @@ var productSorts = map[string]string{
 // stays in sync with the SELECT.
 const productColumns = `id, title, supplier_name, supplier_location, province,
 	min_order_value, min_order_label, price_from, unit, badge, badge_variant,
-	image_url, rating_value, ready_to_ship`
+	image_url, rating_value, ready_to_ship, created_by`
 
 // seedProducts merges both frontend arrays, de-duplicated by id.
 //
@@ -228,6 +248,72 @@ func (s *Store) Products(ctx context.Context, q ProductQuery) ([]Product, int, e
 	return products, total, nil
 }
 
+// CreateProduct inserts one product published by a seller and returns the
+// stored row. The id is assigned by SQLite; the rating starts at 0 and the
+// product is not marked ready to ship, because neither is known at creation
+// time.
+func (s *Store) CreateProduct(ctx context.Context, product NewProduct) (Product, error) {
+	const insert = `
+		INSERT INTO products (title, supplier_name, supplier_location, province,
+			min_order_value, min_order_label, price_from, unit, badge, badge_variant,
+			image_url, rating_value, ready_to_ship, created_by)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 0, 0, ?)`
+
+	result, err := s.conn.ExecContext(ctx, insert,
+		product.Title, product.SupplierName, product.SupplierLocation, product.Province,
+		product.MinOrderValue, product.MinOrderLabel, product.PriceFrom, product.Unit,
+		product.Badge, product.ImageURL, product.CreatedBy,
+	)
+	if err != nil {
+		return Product{}, fmt.Errorf("insert product %q: %w", product.Title, err)
+	}
+
+	id, err := result.LastInsertId()
+	if err != nil {
+		return Product{}, fmt.Errorf("read id of product %q: %w", product.Title, err)
+	}
+
+	created, err := s.Product(ctx, id)
+	if err != nil {
+		return Product{}, err
+	}
+
+	return created, nil
+}
+
+// SellerProducts returns one page of the products published by one seller plus
+// the unpaged total, newest first.
+func (s *Store) SellerProducts(ctx context.Context, sellerID int64, limit, offset int) ([]Product, int, error) {
+	const where = " WHERE created_by = ?"
+
+	var total int
+	if err := s.conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM products"+where, sellerID).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count products of seller %d: %w", sellerID, err)
+	}
+
+	query := "SELECT " + productColumns + " FROM products" + where + " ORDER BY id DESC LIMIT ? OFFSET ?"
+
+	rows, err := s.conn.QueryContext(ctx, query, sellerID, limit, offset)
+	if err != nil {
+		return nil, 0, fmt.Errorf("query products of seller %d: %w", sellerID, err)
+	}
+	defer rows.Close()
+
+	products := make([]Product, 0, limit)
+	for rows.Next() {
+		product, err := scanProduct(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		products = append(products, product)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate products of seller %d: %w", sellerID, err)
+	}
+
+	return products, total, nil
+}
+
 // Product returns a single product, or ErrNotFound when the id is unknown.
 func (s *Store) Product(ctx context.Context, id int64) (Product, error) {
 	query := "SELECT " + productColumns + " FROM products WHERE id = ?"
@@ -245,17 +331,25 @@ func (s *Store) Product(ctx context.Context, id int64) (Product, error) {
 
 // scanProduct reads one row selected with productColumns.
 func scanProduct(row interface{ Scan(...any) error }) (Product, error) {
-	var product Product
+	var (
+		product   Product
+		createdBy sql.NullInt64
+	)
+
 	err := row.Scan(
 		&product.ID, &product.Title, &product.SupplierName, &product.SupplierLocation, &product.Province,
 		&product.MinOrderValue, &product.MinOrderLabel, &product.PriceFrom, &product.Unit, &product.Badge,
-		&product.BadgeVariant, &product.ImageURL, &product.RatingValue, &product.ReadyToShip,
+		&product.BadgeVariant, &product.ImageURL, &product.RatingValue, &product.ReadyToShip, &createdBy,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Product{}, err
 		}
 		return Product{}, fmt.Errorf("scan product: %w", err)
+	}
+
+	if createdBy.Valid {
+		product.CreatedBy = &createdBy.Int64
 	}
 
 	return product, nil

@@ -48,7 +48,12 @@ var schema = []string{
 		badge_variant     TEXT    NOT NULL DEFAULT '',
 		image_url         TEXT    NOT NULL DEFAULT '',
 		rating_value      REAL    NOT NULL DEFAULT 0,
-		ready_to_ship     INTEGER NOT NULL DEFAULT 0
+		ready_to_ship     INTEGER NOT NULL DEFAULT 0,
+		-- created_by links a product to the seller account that published it
+		-- through POST /api/seller/products; the seeded catalogue keeps NULL.
+		-- Databases created before this column existed get it from
+		-- ensureProductOwner.
+		created_by        INTEGER
 	)`,
 	`CREATE INDEX IF NOT EXISTS products_province_idx ON products (province)`,
 	`CREATE INDEX IF NOT EXISTS products_price_idx ON products (price_from)`,
@@ -223,6 +228,34 @@ var schema = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS negotiation_proposals_negotiation_idx
 		ON negotiation_proposals (negotiation_id, created_at)`,
+	// seller_stats, seller_chart_points and seller_funnel carry the showcase
+	// blocks of the seller dashboard
+	// (app/(dashboard)/seller/dashboard/page.tsx). They are seeded verbatim
+	// from that page: the figures describe Torob traffic and bot negotiation
+	// history, which this backend can not compute, so they are display data,
+	// not aggregates.
+	`CREATE TABLE IF NOT EXISTS seller_stats (
+		key      TEXT NOT NULL UNIQUE,
+		label    TEXT NOT NULL,
+		value    TEXT NOT NULL,
+		unit     TEXT NOT NULL,
+		delta    TEXT NOT NULL,
+		footnote TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS seller_chart_points (
+		day           TEXT    NOT NULL UNIQUE,
+		x             INTEGER NOT NULL,
+		mehr_y        INTEGER NOT NULL,
+		shahrivar_y   INTEGER NOT NULL,
+		mehr_ton      TEXT    NOT NULL,
+		shahrivar_ton TEXT    NOT NULL,
+		growth        TEXT    NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS seller_funnel (
+		label TEXT    NOT NULL UNIQUE,
+		value TEXT    NOT NULL,
+		width INTEGER NOT NULL
+	)`,
 }
 
 // Open opens (creating it when missing) the SQLite database at path, applies the
@@ -266,6 +299,13 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 
+	// The owner column and its index are added after the schema pass, because
+	// a database created by an earlier start already has the products table
+	// without created_by.
+	if err := ensureProductOwner(ctx, tx); err != nil {
+		return err
+	}
+
 	seeders := []func(context.Context, *sql.Tx) error{ensureCategories, ensureProducts, ensureSuppliers}
 	for _, seed := range seeders {
 		if err := seed(ctx, tx); err != nil {
@@ -296,11 +336,79 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 
+	// The seller dashboard showcase rows and the submitted supplier dossier
+	// of the seeded seller make GET /api/seller/dashboard and
+	// POST /api/seller/products reachable right after a fresh start.
+	if err := ensureSellerDashboard(ctx, tx); err != nil {
+		return err
+	}
+	if err := ensureSeedSellerRegistration(ctx, tx, sellerID); err != nil {
+		return err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit migration: %w", err)
 	}
 
 	return nil
+}
+
+// ensureProductOwner adds the nullable products.created_by column to databases
+// created before it existed and indexes it. SQLite has no
+// "ADD COLUMN IF NOT EXISTS", so the column list is inspected first; existing
+// rows keep NULL, nothing is rewritten.
+func ensureProductOwner(ctx context.Context, tx *sql.Tx) error {
+	hasColumn, err := tableHasColumn(ctx, tx, "products", "created_by")
+	if err != nil {
+		return err
+	}
+
+	if !hasColumn {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE products ADD COLUMN created_by INTEGER"); err != nil {
+			return fmt.Errorf("add products.created_by: %w", err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`CREATE INDEX IF NOT EXISTS products_created_by_idx ON products (created_by)`,
+	); err != nil {
+		return fmt.Errorf("index products.created_by: %w", err)
+	}
+
+	return nil
+}
+
+// tableHasColumn reports whether table already carries column.
+func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return false, fmt.Errorf("inspect table %s: %w", table, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			position int
+			name     string
+			kind     string
+			notNull  int
+			fallback sql.NullString
+			primary  int
+		)
+
+		if err := rows.Scan(&position, &name, &kind, &notNull, &fallback, &primary); err != nil {
+			return false, fmt.Errorf("scan column of %s: %w", table, err)
+		}
+
+		if name == column {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("iterate columns of %s: %w", table, err)
+	}
+
+	return false, nil
 }
 
 // queryBuilder accumulates the WHERE clauses shared by the list endpoints.

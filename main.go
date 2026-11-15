@@ -114,6 +114,11 @@ func run() error {
 	mux.Handle("GET /api/seller/negotiations", srv.authRequired(http.HandlerFunc(srv.handleSellerNegotiations)))
 	mux.Handle("POST /api/seller/negotiations/{id}/messages", srv.authRequired(http.HandlerFunc(srv.handleSellerNegotiationMessage)))
 	mux.Handle("POST /api/seller/negotiations/{id}/proposals", srv.authRequired(http.HandlerFunc(srv.handleSellerNegotiationProposal)))
+	// Seller dashboard: the seeded showcase blocks plus the live counts, and the
+	// products the caller publishes for its own shop.
+	mux.Handle("GET /api/seller/dashboard", srv.authRequired(http.HandlerFunc(srv.handleSellerDashboard)))
+	mux.Handle("GET /api/seller/products", srv.authRequired(http.HandlerFunc(srv.handleSellerProducts)))
+	mux.Handle("POST /api/seller/products", srv.authRequired(http.HandlerFunc(srv.handleCreateSellerProduct)))
 	mux.HandleFunc("POST /api/auth/send-otp", srv.handleSendOTP)
 	mux.HandleFunc("POST /api/auth/verify-otp", srv.handleVerifyOTP)
 	mux.Handle("GET /api/auth/me", srv.authRequired(http.HandlerFunc(srv.handleMe)))
