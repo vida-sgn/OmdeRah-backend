@@ -113,7 +113,7 @@ func TestCORSPreflight(t *testing.T) {
 
 	requireEqual(t, "status", answer.status, http.StatusNoContent)
 	requireEqual(t, "allow origin", answer.header.Get("Access-Control-Allow-Origin"), allowedOrigin)
-	requireEqual(t, "allow methods", answer.header.Get("Access-Control-Allow-Methods"), "GET, POST, PATCH, OPTIONS")
+	requireEqual(t, "allow methods", answer.header.Get("Access-Control-Allow-Methods"), "GET, POST, PATCH, DELETE, OPTIONS")
 	requireEqual(t, "allow headers", answer.header.Get("Access-Control-Allow-Headers"), "Content-Type, Authorization")
 
 	foreign := httptest.NewRequest(http.MethodOptions, "/api/products", nil)

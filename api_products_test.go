@@ -177,6 +177,7 @@ func TestProductDetail(t *testing.T) {
 	requireEqual(t, "min_order_label", product.MinOrderLabel, "۵۰۰ کیلوگرم")
 	requireEqual(t, "ready_to_ship", product.ReadyToShip, true)
 	requireEqual(t, "rating", product.RatingValue, 4.9)
+	requireEqual(t, "category", product.Category, db.CategoryAgriculture)
 
 	// The seeded catalogue rows belong to nobody.
 	if product.CreatedBy != nil {
@@ -190,17 +191,79 @@ func TestProductDetail(t *testing.T) {
 	requireEqual(t, "error", res.errorMessage(t), "invalid product id")
 }
 
-// TestProductsCategoryFilterIsInert pins the current behaviour of category: the
-// parameter is accepted so the search page's query string stays valid, but the
-// products table has no category column, so it filters nothing. This test
-// changes as soon as that column lands and the filter starts matching.
-func TestProductsCategoryFilterIsInert(t *testing.T) {
+// TestProductsCategoryFilter covers the exact match of the homepage category
+// cards: a known category keeps only its own rows and an unknown value is an
+// empty page, never an error.
+func TestProductsCategoryFilter(t *testing.T) {
 	ts := newTestServer(t)
 
-	envelope := listProducts(t, ts, url.Values{"category": {"کشاورزی و غذایی"}})
-	requireEqual(t, "total", envelope.Total, 9)
-	requireEqual(t, "items", len(envelope.Items), 9)
+	cases := []struct {
+		category string
+		total    int
+		ids      []int64
+	}{
+		{db.CategoryAgriculture, 7, []int64{1, 2, 3, 4, 5, 6, 7}},
+		{db.CategoryElectronics, 1, []int64{8}},
+		{db.CategoryRawMaterials, 1, []int64{9}},
+		{"nope", 0, nil},
+	}
 
-	// The same holds for a value that matches no seed row at all.
-	requireEqual(t, "unknown category", listProducts(t, ts, url.Values{"category": {"nope"}}).Total, 9)
+	for _, testCase := range cases {
+		envelope := listProducts(t, ts, url.Values{"category": {testCase.category}})
+		requireEqual(t, "total of "+testCase.category, envelope.Total, testCase.total)
+
+		if testCase.ids != nil && !slices.Equal(productIDs(envelope.Items), testCase.ids) {
+			t.Errorf("%s ids = %v, want %v", testCase.category, productIDs(envelope.Items), testCase.ids)
+		}
+	}
+
+	// Every returned row carries the category that was asked for.
+	for _, product := range listProducts(t, ts, url.Values{"category": {db.CategoryAgriculture}}).Items {
+		requireEqual(t, "product category", product.Category, db.CategoryAgriculture)
+	}
+
+	// The filter composes with the other parameters of the sidebar.
+	requireEqual(t, "category + province",
+		listProducts(t, ts, url.Values{"category": {db.CategoryAgriculture}, "province": {"گیلان"}}).Total, 2)
+}
+
+// TestProductFacets covers the live counts of the search sidebar: they are
+// computed from the products table, so they equal the filtered totals.
+func TestProductFacets(t *testing.T) {
+	ts := newTestServer(t)
+
+	var facets db.ProductFacets
+	ts.do(http.MethodGet, "/api/products/facets", "", nil).
+		requireStatus(t, http.StatusOK).
+		decode(t, &facets)
+
+	// Nine products, three of them in Mazandaran.
+	provinces := make(map[string]int, len(facets.Provinces))
+	for _, facet := range facets.Provinces {
+		provinces[facet.Name] = facet.Count
+	}
+	requireEqual(t, "provinces", len(facets.Provinces), 4)
+	requireEqual(t, "province مازندران", provinces["مازندران"], 3)
+	requireEqual(t, "province تهران", provinces["تهران"], 3)
+	requireEqual(t, "province گیلان", provinces["گیلان"], 2)
+	requireEqual(t, "province کرمان", provinces["کرمان"], 1)
+
+	categories := make(map[string]int, len(facets.Categories))
+	for _, facet := range facets.Categories {
+		categories[facet.Name] = facet.Count
+	}
+	requireEqual(t, "categories", len(facets.Categories), 3)
+	requireEqual(t, "category کشاورزی و غذایی", categories[db.CategoryAgriculture], 7)
+	requireEqual(t, "category کالای الکترونیک", categories[db.CategoryElectronics], 1)
+	requireEqual(t, "category مواد اولیه", categories[db.CategoryRawMaterials], 1)
+
+	// The counts always agree with the list they describe.
+	for _, facet := range facets.Provinces {
+		total := listProducts(t, ts, url.Values{"province": {facet.Name}}).Total
+		requireEqual(t, "total of "+facet.Name, total, facet.Count)
+	}
+	for _, facet := range facets.Categories {
+		total := listProducts(t, ts, url.Values{"category": {facet.Name}}).Total
+		requireEqual(t, "total of "+facet.Name, total, facet.Count)
+	}
 }

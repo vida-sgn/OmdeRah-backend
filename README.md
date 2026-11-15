@@ -66,6 +66,7 @@ OMDERAH_DB=./tmp/dev.db go run .
 | GET    | `/health`            | Liveness probe: `{"status":"ok"}`.                           |
 | GET    | `/api/categories`    | All categories read from SQLite, in display order.           |
 | GET    | `/api/products`      | Paged product list with filters (see below).                 |
+| GET    | `/api/products/facets` | Live province and category counts of the catalogue.        |
 | GET    | `/api/products/{id}` | One product; `404` `{"error":"product not found"}` if unknown. |
 | GET    | `/api/suppliers`     | Paged supplier list.                                         |
 | GET    | `/api/suppliers/{id}`| Supplier **plus its `products`**; `404` if unknown.            |
@@ -73,9 +74,12 @@ OMDERAH_DB=./tmp/dev.db go run .
 | POST   | `/api/buyer/requests` | Publish a buy request (buyer only) → `201`.                 |
 | GET    | `/api/buyer/requests` | The caller's own buy requests, paged.                       |
 | GET    | `/api/buyer/requests/{id}` | One of the caller's requests (owner only).             |
-| GET    | `/api/buyer/orders`  | The caller's orders, optional `?status=` filter, paged.      |
+| GET    | `/api/buyer/orders`  | The caller's orders, `?status=`/`?from=`/`?to=` filters, paged. |
 | GET    | `/api/buyer/orders/{id}` | One of the caller's orders (owner only).                |
 | POST   | `/api/buyer/orders`  | Place the order of an agreed negotiation (buyer only) → `201`. |
+| GET    | `/api/buyer/saved-products` | The caller's bookmarked products, newest first, paged. |
+| POST   | `/api/buyer/saved-products` | Bookmark one product → `201`.                        |
+| DELETE | `/api/buyer/saved-products/{product_id}` | Remove one bookmark → `204`.             |
 | GET    | `/api/buyer/negotiations` | The caller's negotiations, `?tab=`/`?q=` filters, paged. |
 | POST   | `/api/buyer/negotiations` | Open a thread from a catalogue product (buyer only) → `201`. |
 | GET    | `/api/buyer/negotiations/{id}` | One negotiation with messages, proposals and invoice (owner only). |
@@ -87,10 +91,11 @@ OMDERAH_DB=./tmp/dev.db go run .
 | POST   | `/api/seller/negotiations/{id}/messages` | Seller reply → `201`.                             |
 | POST   | `/api/seller/negotiations/{id}/proposals` | Seller counter-proposal → `201`.                  |
 | GET    | `/api/seller/dashboard` | Seeded KPI/chart/funnel blocks plus the caller's live counts (see below). |
-| GET    | `/api/seller/orders` | The orders of the caller's legal entity, `?status=` filter, paged. |
+| GET    | `/api/seller/orders` | The orders of the caller's legal entity, `?status=`/`?from=`/`?to=` filters, paged. |
 | PATCH  | `/api/seller/orders/{id}` | Move one order one delivery stage forward (owner only). |
 | GET    | `/api/seller/products` | The products the caller published, paged.                   |
 | POST   | `/api/seller/products` | Publish one product for the caller's shop → `201`.         |
+| GET    | `/api/seller/report` | The orders of the caller's legal entity as a CSV download (`?format=csv`). |
 | POST   | `/api/auth/send-otp` | Request a 4-digit login code (see below).                     |
 | POST   | `/api/auth/verify-otp` | Exchange a code for a JWT.                                 |
 | GET    | `/api/auth/me`       | Caller account from the bearer token; `401` without one.       |
@@ -117,8 +122,8 @@ formatted Persian text (`۲۳,۰۰۰ کالا`).
 ### List envelope
 
 `/api/products`, `/api/suppliers`, `/api/buy-requests`, `/api/buyer/requests`,
-`/api/buyer/orders`, `/api/buyer/negotiations`, `/api/seller/negotiations`,
-`/api/seller/products` and `/api/seller/orders`
+`/api/buyer/orders`, `/api/buyer/saved-products`, `/api/buyer/negotiations`,
+`/api/seller/negotiations`, `/api/seller/products` and `/api/seller/orders`
 return:
 
 ```json
@@ -132,7 +137,7 @@ return:
 | Parameter      | Behaviour                                                                 |
 | -------------- | ------------------------------------------------------------------------- |
 | `q`            | Substring match on title, supplier name or province (like the frontend's `matchesQuery`). |
-| `category`     | Accepted for forward compatibility; the seed rows carry no category.       |
+| `category`     | Exact match on the title of one `GET /api/categories` row (`کشاورزی و غذایی`); an unknown value is an empty page, not an error. |
 | `province`     | Exact province match (`مازندران`).                                          |
 | `min_price`    | `price_from >= value`.                                                     |
 | `max_price`    | `price_from <= value`.                                                     |
@@ -143,6 +148,83 @@ return:
 
 `sort=relevant` is `id ASC`; `cheapest`/`expensive` order by `price_from`;
 `rating` orders by `rating_value` descending.
+
+### Categories of the catalogue
+
+`products.category` holds the **title** of one `GET /api/categories` row (not its
+slug), so the homepage cards can link straight to
+`/search?category=<title>`. The nine seeded products are backfilled with the
+best-fitting category of the eight seeded categories:
+
+| Product id | Product | Category |
+| ---------- | ------- | -------- |
+| 1 | برنج طارم هاشمی درجه یک | کشاورزی و غذایی |
+| 2 | برنج صدری دم‌سیاه گیلان | کشاورزی و غذایی |
+| 3 | برنج فجر سورت‌شده | کشاورزی و غذایی |
+| 4 | برنج شیرودی ممتاز | کشاورزی و غذایی |
+| 5 | برنج طارم محلی معطر | کشاورزی و غذایی |
+| 6 | برنج نیم‌دانه هاشمی | کشاورزی و غذایی |
+| 7 | پسته اکبری صادراتی | کشاورزی و غذایی |
+| 8 | لپ‌تاپ لنوو ThinkBook 15 | کالای الکترونیک |
+| 9 | گرانول پلی‌اتیلن بادی HDPE | مواد اولیه |
+
+The other five categories of the seed — ماشین‌آلات صنعتی، ساختمان و مصالح،
+بسته‌بندی، پوشاک و نساجی، سایر دسته‌ها — hold no seeded product, so they are
+listed by `GET /api/categories` but have no facet entry (`count: 0` for the
+sidebar). The backfill only writes a row whose `category` is still empty, so a
+category changed by hand is never overwritten; `POST /api/seller/products`
+stores the `category` a seller sends.
+
+### `GET /api/products/facets`
+
+Live filter counts, computed from the `products` table on every call (empty
+values are left out, order is by count descending, then name):
+
+```json
+{
+  "provinces": [
+    {"name": "تهران", "count": 3},
+    {"name": "مازندران", "count": 3},
+    {"name": "گیلان", "count": 2},
+    {"name": "کرمان", "count": 1}
+  ],
+  "categories": [
+    {"name": "کشاورزی و غذایی", "count": 7},
+    {"name": "مواد اولیه", "count": 1},
+    {"name": "کالای الکترونیک", "count": 1}
+  ]
+}
+```
+
+Each count always equals the `total` of `GET /api/products` with the same
+`?province=` / `?category=`, which is what the search sidebar renders instead of
+the old hard-coded numbers.
+
+### Saved products
+
+The bookmark button of the product page (`ذخیره`) writes one row of
+`saved_products (buyer_id, product_id, saved_at)`, `UNIQUE` per pair:
+
+| Route | Behaviour |
+| ----- | --------- |
+| `GET /api/buyer/saved-products` | The caller's bookmarks, newest first, in the list envelope; each item is the product row plus `saved_at`. |
+| `POST /api/buyer/saved-products` | Body `{"product_id": 7}` → `201` with the saved row. |
+| `DELETE /api/buyer/saved-products/{product_id}` | Removes the bookmark → `204` with no body. |
+
+| Case | Answer |
+| ---- | ------ |
+| Unknown `product_id` | `404 {"error":"product not found"}` |
+| Pair already saved | `409 {"error":"the product is already saved"}` |
+| Missing or non-positive `product_id` | `400 {"error":"validation failed","fields":{"product_id":"is required"}}` |
+| Removing a bookmark that does not exist | `404 {"error":"the product is not saved"}` |
+| Seller token | `403 {"error":"only buyer accounts can use the buyer area"}` |
+
+```console
+$ curl -X POST http://localhost:8080/api/buyer/saved-products \
+    -H "Authorization: Bearer $BUYER_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"product_id":7}'
+{"id":7,"title":"پسته اکبری صادراتی",…,"category":"کشاورزی و غذایی","saved_at":1794736815}
+```
 
 ## Buy requests and orders
 
@@ -214,15 +296,37 @@ delivery stages.
 
 | Route | Behaviour |
 | ----- | --------- |
-| `GET /api/buyer/orders` | The caller's orders, newest first, paged. `?status=` keeps one stage; an unknown value answers `400`. |
+| `GET /api/buyer/orders` | The caller's orders, newest first, paged. `?status=` keeps one stage; `?from=`/`?to=` narrow the list to a date range. An unknown status or a malformed date answers `400`. |
 | `GET /api/buyer/orders/{id}` | One order; `404` if unknown, `403 {"error":"the order belongs to another account"}` for a foreign id. |
 | `POST /api/buyer/orders` | Places the order of one agreed negotiation → `201` with the stored order. |
-| `GET /api/seller/orders` | The orders of the caller's legal entity, newest first, paged, same `?status=` filter. |
+| `GET /api/seller/orders` | The orders of the caller's legal entity, newest first, paged, same `?status=` and `?from=`/`?to=` filters. |
 | `PATCH /api/seller/orders/{id}` | `{"status":"…"}` → `200` with the updated order; only one stage forward is accepted. |
 
 `status` is one of `producing`, `loaded`, `transit`, `delivered` — the
 `statusType` values of the dashboard, enforced by a `CHECK` constraint on the
 table.
+
+#### Date range (`?from=` / `?to=`)
+
+Both order lists accept the range the dashboard's «۷ روز گذشته» / «۳۰ روز گذشته»
+control sends. The bounds are **unix seconds** — the same shape the API returns
+for `created_at` — and the interval is **closed**, so an order created exactly on
+a bound is kept:
+
+| Parameter | Behaviour |
+| --------- | --------- |
+| `from` | `created_at >= value`. |
+| `to` | `created_at <= value`. |
+| neither | Every order of the caller. |
+| `from=abc` | `400 {"error":"from must be unix seconds"}` |
+| `to=-5` | `400 {"error":"to must be unix seconds"}` |
+
+```console
+# the orders of the last seven days (now - 7 * 86400 .. now)
+$ curl -H "Authorization: Bearer $BUYER_TOKEN" \
+    "http://localhost:8080/api/buyer/orders?from=1794130000&to=1794734800"
+{"items":[…],"total":3,"page":1,"per_page":12,"total_pages":1}
+```
 
 ```console
 $ curl -H "Authorization: Bearer $BUYER_TOKEN" \
@@ -580,7 +684,7 @@ fields; the rest of the body is optional:
 | `price_from` | required, positive, tomans per kg (قیمت پایه هر کیلو) |
 | `unit` | optional, defaults to `تومان / کیلوگرم` |
 | `badge`, `image_url` | optional display fields of the catalogue rows |
-| `category` | accepted but **not stored**: the `products` table has no category column, like the `category` filter of `GET /api/products` |
+| `category` | optional; the title of one `GET /api/categories` row, stored as `products.category` so `?category=` finds the row |
 
 The supplier block never comes from the request: `supplier_name` is the
 `legal_name` of the caller's dossier, `supplier_location` its `province · city`
@@ -612,6 +716,30 @@ $ curl -H "Authorization: Bearer $SELLER_TOKEN" \
  "total":1,"page":1,"per_page":12,"total_pages":1}
 ```
 
+### Seller report (CSV)
+
+`GET /api/seller/report?format=csv` backs the dashboard's «دریافت گزارش» button:
+it answers the orders of the caller's legal entity as a downloadable file, with
+the same by-name scope as `GET /api/seller/orders` (no paging, newest first).
+
+| Aspect | Value |
+| ------ | ----- |
+| Headers | `Content-Type: text/csv; charset=utf-8`, `Content-Disposition: attachment; filename="report.csv"` |
+| Columns | `order_number, date, product, quantity, unit_price, total_price, status` |
+| `date` | The calendar day of `created_at` in UTC (`2026-10-04`) |
+| Prices | Plain integers in tomans, so a spreadsheet can sum them |
+| `format` | `csv` only; a missing or different value answers `400 {"error":"format must be \"csv\""}` |
+| No dossier | `200` with the header row only |
+| Buyer token | `403 {"error":"only seller accounts can use the seller area"}` |
+
+```console
+$ curl -H "Authorization: Bearer $SELLER_TOKEN" \
+    "http://localhost:8080/api/seller/report?format=csv" -OJ
+$ cat report.csv
+order_number,date,product,quantity,unit_price,total_price,status
+1405-0842,2026-10-04,برنج طارم هاشمی درجه یک,۱,۰۰۰ کیلوگرم,130000,130000000,producing
+```
+
 ### Seeded supplier dossier
 
 The seed seller (`09121111111`) also owns a **submitted** dossier, so the
@@ -626,12 +754,16 @@ hand-edited registration is never overwritten.
 ### Migration
 
 Two columns were added to existing tables — `products.created_by` and
-`orders.negotiation_id`. SQLite has no `ADD COLUMN IF NOT EXISTS`, so on every
-start the migration inspects `PRAGMA table_info(…)` and adds the nullable column
-plus its index when it is missing (`orders.negotiation_id` gets a `UNIQUE`
-index, so one thread owns at most one order). Existing rows keep their values
-and answer `"created_by": null` / `"negotiation_id": null`; nothing is
-rewritten or dropped. The three seller tables are plain
+`orders.negotiation_id` — plus three more from later parts:
+`products.category`, `supplier_registrations.tracking_code` and the
+`saved_products` table. SQLite has no `ADD COLUMN IF NOT EXISTS`, so on every
+start the migration inspects `PRAGMA table_info(…)` and adds the missing column
+plus its index when it is absent (`orders.negotiation_id` gets a `UNIQUE` index,
+so one thread owns at most one order). Existing rows keep their values and answer
+`"created_by": null` / `"negotiation_id": null`; nothing is rewritten or
+dropped. `products.category` is then backfilled from the seed mapping (only where
+it is still empty) and every dossier that already left `draft` is stamped with
+its tracking code. The seller tables and `saved_products` are plain
 `CREATE TABLE IF NOT EXISTS` additions.
 
 ## Phone-OTP auth
@@ -729,7 +861,8 @@ $ curl -X POST http://localhost:8080/api/supplier-registrations \
   "owner_name": "…", "owner_national_code": "…",
   "province": "…", "city": "…", "address": "…", "warehouse_name": "…",
   "postal_code": "…", "warehouse_lat": 35.3542, "warehouse_lng": 51.2841,
-  "submitted_at": null, "created_at": 1763200000, "updated_at": 1763200000,
+  "tracking_code": "", "submitted_at": null, "created_at": 1763200000,
+  "updated_at": 1763200000,
   "documents": [
     {"id": 1, "registration_id": 1, "doc_type": "business_license",
      "file_path": "uploads/9f2c…e1.pdf", "original_name": "license.pdf",
@@ -821,15 +954,29 @@ three steps **and** both documents. While something is missing it answers
 }
 ```
 
-On success the dossier is reloaded with `status: "submitted"` and
-`submitted_at` set (`200`). Submitting twice answers
+On success the dossier is reloaded with `status: "submitted"`,
+`submitted_at` set and a `tracking_code` (`200`). Submitting twice answers
 `409 {"error":"only a draft registration can be submitted"}` — like any other
 write on a dossier that is no longer a draft.
+
+#### Tracking code
+
+The reference is derived from the row id on the server, never from the client:
+`"OMD-1405-"` plus the id zero padded to six digits.
+
+| Registration | `tracking_code` |
+| ------------ | --------------- |
+| 1 | `OMD-1405-000001` |
+| 42 | `OMD-1405-000042` |
+
+It is returned by the submit response and by the dossier payload of every read
+(`GET /api/supplier-registrations/me` and `/{id}`, which is what the review page
+shows), and it stays empty (`""`) while the dossier is still a `draft`.
 
 ## CORS
 
 `http://localhost:3000` (the Next.js dev server) is the only allowed origin, with
-`GET`, `POST`, `PATCH` and `OPTIONS` methods and the `Content-Type` plus
+`GET`, `POST`, `PATCH`, `DELETE` and `OPTIONS` methods and the `Content-Type` plus
 `Authorization` request headers. `OPTIONS` preflights are answered with `204`.
 Requests from any other origin simply receive no CORS headers.
 

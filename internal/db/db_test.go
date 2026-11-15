@@ -162,6 +162,109 @@ func TestProductQueries(t *testing.T) {
 	}
 }
 
+// TestOpenMigratesLegacyProductsCategory covers the idempotent migration of an
+// existing database: a products table created before products.category existed
+// gains the column on the next start and gets the seed mapping backfilled into
+// it, while a category set on purpose afterwards survives every later start.
+func TestOpenMigratesLegacyProductsCategory(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "omderah.db")
+
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("open test database: %v", err)
+	}
+
+	// Rebuild the table the way a database of the previous release looks: no
+	// category column and no value in it. The index goes first, because SQLite
+	// refuses to drop an indexed column.
+	for _, statement := range []string{
+		"DROP INDEX IF EXISTS products_category_idx",
+		"ALTER TABLE products DROP COLUMN category",
+	} {
+		if _, err := store.conn.Exec(statement); err != nil {
+			t.Fatalf("prepare the legacy table (%s): %v", statement, err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close legacy database: %v", err)
+	}
+
+	for _, start := range []string{"first restart", "second restart"} {
+		migrated, err := Open(path)
+		if err != nil {
+			t.Fatalf("%s: open migrated database: %v", start, err)
+		}
+
+		products, total, err := migrated.Products(ctx, ProductQuery{Category: CategoryAgriculture, Limit: 100})
+		if err != nil {
+			migrated.Close()
+			t.Fatalf("%s: filter the backfilled catalogue: %v", start, err)
+		}
+		if total != 7 || len(products) != 7 {
+			migrated.Close()
+			t.Fatalf("%s: %s total = %d, items = %d, want 7 and 7",
+				start, CategoryAgriculture, total, len(products))
+		}
+
+		// The two non-food rows get the other two categories, so no seed row is
+		// left without one, and the index exists again.
+		laptop, err := migrated.Product(ctx, 8)
+		if err != nil {
+			migrated.Close()
+			t.Fatalf("%s: load the laptop: %v", start, err)
+		}
+		if laptop.Category != CategoryElectronics {
+			migrated.Close()
+			t.Errorf("%s: laptop category = %q, want %q", start, laptop.Category, CategoryElectronics)
+		}
+
+		var indexes int
+		if err := migrated.conn.QueryRow(
+			"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'products_category_idx'",
+		).Scan(&indexes); err != nil {
+			migrated.Close()
+			t.Fatalf("%s: count the category index: %v", start, err)
+		}
+		if indexes != 1 {
+			migrated.Close()
+			t.Errorf("%s: products_category_idx rows = %d, want 1", start, indexes)
+		}
+
+		if err := migrated.Close(); err != nil {
+			t.Fatalf("%s: close migrated database: %v", start, err)
+		}
+	}
+
+	// The backfill only fills empty values, so a category set by hand is never
+	// rewritten by the next start.
+	edited, err := Open(path)
+	if err != nil {
+		t.Fatalf("open the migrated database for editing: %v", err)
+	}
+	if _, err := edited.conn.Exec("UPDATE products SET category = ? WHERE id = 8", "دسته دستی"); err != nil {
+		edited.Close()
+		t.Fatalf("set a category by hand: %v", err)
+	}
+	if err := edited.Close(); err != nil {
+		t.Fatalf("close the edited database: %v", err)
+	}
+
+	again, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen the edited database: %v", err)
+	}
+	t.Cleanup(func() { again.Close() })
+
+	kept, err := again.Product(ctx, 8)
+	if err != nil {
+		t.Fatalf("load the hand-edited row: %v", err)
+	}
+	if kept.Category != "دسته دستی" {
+		t.Errorf("hand-edited category = %q, want %q", kept.Category, "دسته دستی")
+	}
+}
+
 // TestOrderStatusHelpers covers the two pure helpers of the delivery flow.
 func TestOrderStatusHelpers(t *testing.T) {
 	steps := []struct {

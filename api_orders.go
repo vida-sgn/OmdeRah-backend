@@ -26,7 +26,8 @@ type sellerOrderPayload struct {
 }
 
 // handleMyOrders lists the orders of the calling buyer. ?status= keeps one
-// delivery stage (producing, loaded, transit, delivered).
+// delivery stage (producing, loaded, transit, delivered); ?from= and ?to= narrow
+// the list to a closed interval of unix seconds, the shape of Order.CreatedAt.
 func (s *server) handleMyOrders(w http.ResponseWriter, r *http.Request) {
 	claims, ok := s.buyerOnly(w, r)
 	if !ok {
@@ -39,11 +40,18 @@ func (s *server) handleMyOrders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	from, to, ok := dateRange(w, r)
+	if !ok {
+		return
+	}
+
 	page, perPage := pagination(r)
 
 	orders, total, err := s.store.Orders(r.Context(), db.OrderQuery{
 		BuyerID: claims.UserID,
 		Status:  status,
+		From:    from,
+		To:      to,
 		Limit:   perPage,
 		Offset:  (page - 1) * perPage,
 	})
@@ -179,6 +187,11 @@ func (s *server) handleSellerOrders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	from, to, ok := dateRange(w, r)
+	if !ok {
+		return
+	}
+
 	page, perPage := pagination(r)
 
 	registration, err := s.store.RegistrationByUser(r.Context(), claims.UserID)
@@ -195,6 +208,8 @@ func (s *server) handleSellerOrders(w http.ResponseWriter, r *http.Request) {
 	orders, total, err := s.store.Orders(r.Context(), db.OrderQuery{
 		SupplierName: registration.LegalName,
 		Status:       status,
+		From:         from,
+		To:           to,
 		Limit:        perPage,
 		Offset:       (page - 1) * perPage,
 	})
@@ -260,6 +275,36 @@ func (s *server) handleSellerOrderStatus(w http.ResponseWriter, r *http.Request)
 	}
 
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// dateRange reads the from/to query parameters shared by both order lists. The
+// bounds are unix seconds — the shape Order.CreatedAt is returned in — and the
+// interval they describe is closed, so an order created exactly on a bound is
+// kept. A malformed value answers 400 and ok=false; an absent bound stays 0 and
+// leaves that side unbounded.
+func dateRange(w http.ResponseWriter, r *http.Request) (from, to int64, ok bool) {
+	for _, param := range []struct {
+		name   string
+		target *int64
+	}{
+		{"from", &from},
+		{"to", &to},
+	} {
+		raw := strings.TrimSpace(r.URL.Query().Get(param.name))
+		if raw == "" {
+			continue
+		}
+
+		value, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || value < 0 {
+			writeError(w, http.StatusBadRequest, param.name+" must be unix seconds")
+			return 0, 0, false
+		}
+
+		*param.target = value
+	}
+
+	return from, to, true
 }
 
 // ownsOrder reports whether the order belongs to the caller's legal entity. A

@@ -297,6 +297,17 @@ func TestRegistrationSubmit(t *testing.T) {
 		t.Fatal("submitted_at is empty")
 	}
 
+	// The tracking code is derived from the row id and is part of both the
+	// submit answer and the dossier payload.
+	wantCode := fmt.Sprintf("OMD-1405-%06d", registration.ID)
+	requireEqual(t, "tracking code", submitted.TrackingCode, wantCode)
+
+	var dossier db.RegistrationDetail
+	ts.do(http.MethodGet, base, seller.token, nil).
+		requireStatus(t, http.StatusOK).
+		decode(t, &dossier)
+	requireEqual(t, "dossier tracking code", dossier.TrackingCode, wantCode)
+
 	// A submitted dossier cannot be submitted twice nor edited any more.
 	res = ts.do(http.MethodPost, base+"/submit", seller.token, nil).
 		requireStatus(t, http.StatusConflict)

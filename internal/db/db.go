@@ -49,6 +49,10 @@ var schema = []string{
 		image_url         TEXT    NOT NULL DEFAULT '',
 		rating_value      REAL    NOT NULL DEFAULT 0,
 		ready_to_ship     INTEGER NOT NULL DEFAULT 0,
+		-- category holds the title of one GET /api/categories row; the seeded
+		-- rows are backfilled by ensureProducts and databases created before
+		-- this column existed get it from ensureProductCategory.
+		category          TEXT    NOT NULL DEFAULT '',
 		-- created_by links a product to the seller account that published it
 		-- through POST /api/seller/products; the seeded catalogue keeps NULL.
 		-- Databases created before this column existed get it from
@@ -57,6 +61,9 @@ var schema = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS products_province_idx ON products (province)`,
 	`CREATE INDEX IF NOT EXISTS products_price_idx ON products (price_from)`,
+	// products_category_idx is created by ensureProductCategory, after the column
+	// exists: a database of the previous release has no category yet, and an
+	// index on it here would fail the whole schema run before the migration.
 	`CREATE TABLE IF NOT EXISTS suppliers (
 		id             INTEGER PRIMARY KEY,
 		name           TEXT    NOT NULL,
@@ -115,6 +122,11 @@ var schema = []string{
 		postal_code           TEXT    NOT NULL DEFAULT '',
 		warehouse_lat         REAL,
 		warehouse_lng         REAL,
+		-- tracking_code is the reference the applicant quotes to support
+		-- ("OMD-1405-000001"); it is stamped on submit and stays empty on a
+		-- draft. Databases created before this column existed get it from
+		-- ensureRegistrationTracking.
+		tracking_code         TEXT    NOT NULL DEFAULT '',
 		submitted_at          INTEGER,
 		created_at            INTEGER NOT NULL,
 		updated_at            INTEGER NOT NULL
@@ -169,6 +181,16 @@ var schema = []string{
 		created_at        INTEGER NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS orders_buyer_idx ON orders (buyer_id, status)`,
+	// saved_products is the buyer bookmark list of the product page: one row per
+	// (buyer, product) pair, newest first when listed.
+	`CREATE TABLE IF NOT EXISTS saved_products (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		buyer_id   INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+		product_id INTEGER NOT NULL REFERENCES products (id) ON DELETE CASCADE,
+		saved_at   INTEGER NOT NULL,
+		UNIQUE (buyer_id, product_id)
+	)`,
+	`CREATE INDEX IF NOT EXISTS saved_products_buyer_idx ON saved_products (buyer_id, saved_at DESC)`,
 	// negotiations mirrors the NEGOTIATIONS array of the buyer negotiations
 	// page (app/(dashboard)/buyer/negotiations/page.tsx): one thread per deal.
 	// The money fields are stored, never recomputed, and the seller dashboard
@@ -309,6 +331,15 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 
+	// Same for the category of a product and the tracking code of a submitted
+	// supplier dossier.
+	if err := ensureProductCategory(ctx, tx); err != nil {
+		return err
+	}
+	if err := ensureRegistrationTracking(ctx, tx); err != nil {
+		return err
+	}
+
 	// The same holds for the order link to the negotiation it was placed from.
 	if err := ensureOrderNegotiation(ctx, tx); err != nil {
 		return err
@@ -381,6 +412,60 @@ func ensureProductOwner(ctx context.Context, tx *sql.Tx) error {
 		`CREATE INDEX IF NOT EXISTS products_created_by_idx ON products (created_by)`,
 	); err != nil {
 		return fmt.Errorf("index products.created_by: %w", err)
+	}
+
+	return nil
+}
+
+// ensureProductCategory adds the products.category column to databases created
+// before it existed and indexes it. Existing rows start empty; ensureProducts
+// backfills the seeded catalogue on every start.
+func ensureProductCategory(ctx context.Context, tx *sql.Tx) error {
+	hasColumn, err := tableHasColumn(ctx, tx, "products", "category")
+	if err != nil {
+		return err
+	}
+
+	if !hasColumn {
+		if _, err := tx.ExecContext(ctx,
+			"ALTER TABLE products ADD COLUMN category TEXT NOT NULL DEFAULT ''",
+		); err != nil {
+			return fmt.Errorf("add products.category: %w", err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`CREATE INDEX IF NOT EXISTS products_category_idx ON products (category)`,
+	); err != nil {
+		return fmt.Errorf("index products.category: %w", err)
+	}
+
+	return nil
+}
+
+// ensureRegistrationTracking adds the supplier_registrations.tracking_code
+// column to databases created before it existed and stamps the code of every
+// dossier that already left the draft status, so a submitted registration is
+// never without its reference.
+func ensureRegistrationTracking(ctx context.Context, tx *sql.Tx) error {
+	hasColumn, err := tableHasColumn(ctx, tx, "supplier_registrations", "tracking_code")
+	if err != nil {
+		return err
+	}
+
+	if !hasColumn {
+		if _, err := tx.ExecContext(ctx,
+			"ALTER TABLE supplier_registrations ADD COLUMN tracking_code TEXT NOT NULL DEFAULT ''",
+		); err != nil {
+			return fmt.Errorf("add supplier_registrations.tracking_code: %w", err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE supplier_registrations SET tracking_code = `+trackingCodeSQL+`
+		WHERE tracking_code = '' AND status <> ?`, RegistrationDraft,
+	); err != nil {
+		return fmt.Errorf("backfill supplier_registrations.tracking_code: %w", err)
 	}
 
 	return nil

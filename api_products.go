@@ -13,7 +13,8 @@ import (
 // handleProducts lists products for the search page.
 //
 // Supported filters: q, category, province, min_price, max_price, min_order,
-// ready_to_ship, sort, page and per_page.
+// ready_to_ship, sort, page and per_page. category matches the title of one
+// GET /api/categories row exactly; an unknown value is simply an empty page.
 func (s *server) handleProducts(w http.ResponseWriter, r *http.Request) {
 	page, perPage := pagination(r)
 
@@ -23,10 +24,9 @@ func (s *server) handleProducts(w http.ResponseWriter, r *http.Request) {
 	minPrice, _ := intParam(r, "min_price")
 	maxPrice, _ := intParam(r, "max_price")
 
-	// category is accepted so the query string of the frontend stays valid, but
-	// the seed rows carry no category: neither PRODUCTS array tags its items.
 	products, total, err := s.store.Products(r.Context(), db.ProductQuery{
 		Search:      strings.TrimSpace(r.URL.Query().Get("q")),
+		Category:    strings.TrimSpace(r.URL.Query().Get("category")),
 		Province:    strings.TrimSpace(r.URL.Query().Get("province")),
 		MinPrice:    minPrice,
 		MaxPrice:    maxPrice,
@@ -43,6 +43,19 @@ func (s *server) handleProducts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeList(w, products, total, page, perPage)
+}
+
+// handleProductFacets returns the live filter counts of the search page: how
+// many products carry each province and each category of the catalogue.
+func (s *server) handleProductFacets(w http.ResponseWriter, r *http.Request) {
+	facets, err := s.store.ProductFacets(r.Context())
+	if err != nil {
+		log.Printf("list product facets: %v", err)
+		writeError(w, http.StatusInternalServerError, "could not load the facets")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, facets)
 }
 
 // handleProduct returns a single product, or 404 when the id is unknown.

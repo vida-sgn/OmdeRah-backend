@@ -35,9 +35,8 @@ type sellerProductPayload struct {
 	MinOrderValue int64  `json:"min_order_value"`
 	PriceFrom     int64  `json:"price_from"`
 	Unit          string `json:"unit"`
-	// Category is accepted for forward compatibility, like the category
-	// filter of GET /api/products: the products table has no category column
-	// and neither seed array tags its rows, so it is not stored.
+	// Category is the title of one GET /api/categories row; it is stored as
+	// the products.category of the new row, so the search filter finds it.
 	Category string `json:"category"`
 	Badge    string `json:"badge"`
 	ImageURL string `json:"image_url"`
@@ -146,6 +145,7 @@ func (s *server) handleCreateSellerProduct(w http.ResponseWriter, r *http.Reques
 		SupplierName:     registration.LegalName,
 		SupplierLocation: supplierLocation(registration.Registration),
 		Province:         registration.Province,
+		Category:         payload.Category,
 		MinOrderValue:    payload.MinOrderValue,
 		MinOrderLabel:    persianNumber(payload.MinOrderValue) + " کیلوگرم",
 		PriceFrom:        payload.PriceFrom,

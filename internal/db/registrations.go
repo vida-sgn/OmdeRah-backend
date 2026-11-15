@@ -25,6 +25,19 @@ const (
 	DocTypeNationalIDCard  = "national_id_card"
 )
 
+// trackingCodePrefix starts the reference of a submitted dossier; the
+// registration id follows zero padded to six digits ("OMD-1405-000001").
+const trackingCodePrefix = "OMD-1405-"
+
+// trackingCodeSQL renders TrackingCode in SQL, so the migration and the seller
+// seeder can stamp rows whose id is only known to the database.
+const trackingCodeSQL = `printf('OMD-1405-%06d', id)`
+
+// TrackingCode renders the reference of one registration.
+func TrackingCode(id int64) string {
+	return fmt.Sprintf("%s%06d", trackingCodePrefix, id)
+}
+
 // Registration is the supplier onboarding dossier of one seller account. The
 // three wizard steps map onto the three groups of columns.
 type Registration struct {
@@ -56,6 +69,10 @@ type Registration struct {
 	PostalCode    string   `json:"postal_code"`
 	WarehouseLat  *float64 `json:"warehouse_lat"`
 	WarehouseLng  *float64 `json:"warehouse_lng"`
+
+	// TrackingCode is the reference the applicant quotes to support
+	// ("OMD-1405-000001"); it is stamped on submit and stays empty on a draft.
+	TrackingCode string `json:"tracking_code"`
 
 	SubmittedAt *int64 `json:"submitted_at"`
 	CreatedAt   int64  `json:"created_at"`
@@ -117,7 +134,7 @@ const registrationColumns = `id, user_id, status,
 	activity_field, representative_name, representative_role, representative_mobile, landline,
 	owner_name, owner_national_code,
 	province, city, address, warehouse_name, postal_code, warehouse_lat, warehouse_lng,
-	submitted_at, created_at, updated_at`
+	tracking_code, submitted_at, created_at, updated_at`
 
 // documentColumns is the scan order of the document queries.
 const documentColumns = `id, registration_id, doc_type, file_path, original_name, uploaded_at`
@@ -339,16 +356,19 @@ func (s *Store) SaveDocument(ctx context.Context, registrationID int64, docType,
 	return document, previous, nil
 }
 
-// SubmitRegistration moves a draft to submitted and stamps submitted_at. The
-// status guard makes the transition idempotent-unfriendly on purpose: submitted
-// reports whether the row was still a draft.
+// SubmitRegistration moves a draft to submitted, stamps submitted_at and stores
+// the tracking code derived from the row id. The status guard makes the
+// transition idempotent-unfriendly on purpose: submitted reports whether the row
+// was still a draft.
 func (s *Store) SubmitRegistration(ctx context.Context, id, now int64) (bool, error) {
 	const query = `
 		UPDATE supplier_registrations
-		SET status = ?, submitted_at = ?, updated_at = ?
+		SET status = ?, tracking_code = ?, submitted_at = ?, updated_at = ?
 		WHERE id = ? AND status = ?`
 
-	result, err := s.conn.ExecContext(ctx, query, RegistrationSubmitted, now, now, id, RegistrationDraft)
+	result, err := s.conn.ExecContext(ctx, query,
+		RegistrationSubmitted, TrackingCode(id), now, now, id, RegistrationDraft,
+	)
 	if err != nil {
 		return false, fmt.Errorf("submit registration %d: %w", id, err)
 	}
@@ -435,6 +455,7 @@ func scanRegistration(row interface{ Scan(...any) error }) (Registration, error)
 		&registration.Province, &registration.City, &registration.Address,
 		&registration.WarehouseName, &registration.PostalCode,
 		&latitude, &longitude,
+		&registration.TrackingCode,
 		&submittedAt, &registration.CreatedAt, &registration.UpdatedAt,
 	)
 	if err != nil {

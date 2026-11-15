@@ -64,11 +64,15 @@ type Order struct {
 
 // OrderQuery holds the list filters of both dashboards: the buyer handler sets
 // BuyerID and the seller handler SupplierName, the legal name its orders carry.
-// An empty Status keeps every stage.
+// An empty Status keeps every stage; From and To are unix seconds (the shape of
+// Order.CreatedAt) and narrow the list to that closed interval, 0 meaning
+// "unbounded on this side".
 type OrderQuery struct {
 	BuyerID      int64
 	SupplierName string
 	Status       string
+	From         int64
+	To           int64
 	Limit        int
 	Offset       int
 }
@@ -182,8 +186,45 @@ func (q OrderQuery) conditions() (string, []any) {
 	if q.Status != "" {
 		builder.add("status = ?", q.Status)
 	}
+	if q.From > 0 {
+		builder.add("created_at >= ?", q.From)
+	}
+	if q.To > 0 {
+		builder.add("created_at <= ?", q.To)
+	}
 
 	return builder.where(), builder.args
+}
+
+// SupplierOrders returns every order of one legal entity, newest first, without
+// paging: it backs the CSV report, which always carries the whole list. An
+// empty supplier name matches nothing.
+func (s *Store) SupplierOrders(ctx context.Context, supplierName string) ([]Order, error) {
+	if supplierName == "" {
+		return []Order{}, nil
+	}
+
+	query := "SELECT " + orderColumns + " FROM orders WHERE supplier_name = ? ORDER BY created_at DESC, id DESC"
+
+	rows, err := s.conn.QueryContext(ctx, query, supplierName)
+	if err != nil {
+		return nil, fmt.Errorf("query orders of supplier %q: %w", supplierName, err)
+	}
+	defer rows.Close()
+
+	orders := make([]Order, 0, 16)
+	for rows.Next() {
+		order, err := scanOrder(rows)
+		if err != nil {
+			return nil, err
+		}
+		orders = append(orders, order)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate orders of supplier %q: %w", supplierName, err)
+	}
+
+	return orders, nil
 }
 
 // NextOrderStatus returns the stage that follows status in the delivery flow

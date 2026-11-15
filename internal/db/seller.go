@@ -215,6 +215,15 @@ func ensureSeedSellerRegistration(ctx context.Context, tx *sql.Tx, sellerID int6
 		return fmt.Errorf("seed supplier registration of seller %d: %w", sellerID, err)
 	}
 
+	// The row id is only known after the insert, so the reference of the seeded
+	// dossier is stamped by the database itself.
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE supplier_registrations SET tracking_code = `+trackingCodeSQL+
+			` WHERE user_id = ? AND tracking_code = ''`, sellerID,
+	); err != nil {
+		return fmt.Errorf("stamp tracking code of seller %d: %w", sellerID, err)
+	}
+
 	return nil
 }
 

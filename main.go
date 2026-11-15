@@ -134,6 +134,7 @@ func (s *server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /api/categories", s.handleCategories)
 	mux.HandleFunc("GET /api/products", s.handleProducts)
+	mux.HandleFunc("GET /api/products/facets", s.handleProductFacets)
 	mux.HandleFunc("GET /api/products/{id}", s.handleProduct)
 	mux.HandleFunc("GET /api/suppliers", s.handleSuppliers)
 	mux.HandleFunc("GET /api/suppliers/{id}", s.handleSupplier)
@@ -145,6 +146,11 @@ func (s *server) routes() *http.ServeMux {
 	mux.Handle("GET /api/buyer/requests/{id}", s.authRequired(http.HandlerFunc(s.handleMyBuyRequest)))
 	mux.Handle("GET /api/buyer/orders", s.authRequired(http.HandlerFunc(s.handleMyOrders)))
 	mux.Handle("GET /api/buyer/orders/{id}", s.authRequired(http.HandlerFunc(s.handleMyOrder)))
+	// Saved products are the bookmarks of the product page, one row per buyer
+	// and product.
+	mux.Handle("GET /api/buyer/saved-products", s.authRequired(http.HandlerFunc(s.handleSavedProducts)))
+	mux.Handle("POST /api/buyer/saved-products", s.authRequired(http.HandlerFunc(s.handleSaveProduct)))
+	mux.Handle("DELETE /api/buyer/saved-products/{product_id}", s.authRequired(http.HandlerFunc(s.handleUnsaveProduct)))
 	// Placing an order from an agreed negotiation: the seller side reads the
 	// same rows and moves them along the delivery stages.
 	mux.Handle("POST /api/buyer/orders", s.authRequired(http.HandlerFunc(s.handleCreateBuyerOrder)))
@@ -169,6 +175,8 @@ func (s *server) routes() *http.ServeMux {
 	mux.Handle("GET /api/seller/dashboard", s.authRequired(http.HandlerFunc(s.handleSellerDashboard)))
 	mux.Handle("GET /api/seller/products", s.authRequired(http.HandlerFunc(s.handleSellerProducts)))
 	mux.Handle("POST /api/seller/products", s.authRequired(http.HandlerFunc(s.handleCreateSellerProduct)))
+	// The CSV report of the dashboard's "دریافت گزارش" button.
+	mux.Handle("GET /api/seller/report", s.authRequired(http.HandlerFunc(s.handleSellerReport)))
 	mux.HandleFunc("POST /api/auth/send-otp", s.handleSendOTP)
 	mux.HandleFunc("POST /api/auth/verify-otp", s.handleVerifyOTP)
 	mux.Handle("GET /api/auth/me", s.authRequired(http.HandlerFunc(s.handleMe)))
@@ -209,7 +217,7 @@ func withCORS(next http.Handler) http.Handler {
 
 		if r.Header.Get("Origin") == allowedOrigin {
 			w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 			w.Header().Set("Access-Control-Max-Age", "600")
 		}

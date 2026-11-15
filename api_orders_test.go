@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"testing"
 
 	"omderah-backend/internal/db"
@@ -232,4 +233,88 @@ func TestBuyerOrderFiltersAndPaging(t *testing.T) {
 
 	res = ts.do(http.MethodGet, "/api/buyer/orders", "", nil).requireStatus(t, http.StatusUnauthorized)
 	requireEqual(t, "error", res.errorMessage(t), "missing bearer token")
+}
+
+// TestOrderDateRange covers the from/to bounds of both order lists. The bounds
+// are unix seconds — the shape created_at is returned in — and closed, so an
+// order created exactly on a bound stays in the list.
+func TestOrderDateRange(t *testing.T) {
+	ts := newTestServer(t)
+	buyer := ts.seedBuyerSession()
+	seller := ts.seedSellerSession()
+
+	all := decodeList[db.Order](t, ts.do(http.MethodGet, "/api/buyer/orders", buyer.token, nil).
+		requireStatus(t, http.StatusOK))
+	requireEqual(t, "seeded total", all.Total, 5)
+
+	// The seeded rows are dated seedEpoch, -1, -2, -4 and -6 days.
+	newest := all.Items[0].CreatedAt
+	requireEqual(t, "newest is the first row", all.Items[0].ID, int64(1))
+	const day = 24 * 60 * 60
+
+	cases := []struct {
+		name   string
+		values url.Values
+		total  int
+		ids    []int64
+	}{
+		{"from three days ago", url.Values{"from": {fmt.Sprint(newest - 3*day)}}, 3, []int64{1, 2, 3}},
+		{"to three days ago", url.Values{"to": {fmt.Sprint(newest - 3*day)}}, 2, []int64{4, 5}},
+		{"from today", url.Values{"from": {fmt.Sprint(newest)}}, 1, []int64{1}},
+		{"closed window", url.Values{
+			"from": {fmt.Sprint(newest - 2*day)}, "to": {fmt.Sprint(newest - day)},
+		}, 2, []int64{2, 3}},
+		{"beyond every row", url.Values{"from": {fmt.Sprint(newest + day)}}, 0, nil},
+	}
+
+	for _, testCase := range cases {
+		envelope := decodeList[db.Order](t, ts.do(http.MethodGet,
+			queryPath("/api/buyer/orders", testCase.values), buyer.token, nil).
+			requireStatus(t, http.StatusOK))
+
+		requireEqual(t, testCase.name+" total", envelope.Total, testCase.total)
+		if testCase.ids != nil && !slices.Equal(orderIDs(envelope.Items), testCase.ids) {
+			t.Errorf("%s ids = %v, want %v", testCase.name, orderIDs(envelope.Items), testCase.ids)
+		}
+	}
+
+	// The same bounds narrow the seller list to the rows of its legal entity.
+	path := queryPath("/api/seller/orders", url.Values{"from": {fmt.Sprint(newest - day)}})
+	envelope := decodeList[db.Order](t, ts.do(http.MethodGet, path, seller.token, nil).
+		requireStatus(t, http.StatusOK))
+	requireEqual(t, "seller window total", envelope.Total, 1)
+	requireEqual(t, "seller window row", envelope.Items[0].OrderNumber, "1405-0842")
+
+	path = queryPath("/api/seller/orders", url.Values{"from": {fmt.Sprint(newest + day)}})
+	requireEqual(t, "seller beyond every row",
+		decodeList[db.Order](t, ts.do(http.MethodGet, path, seller.token, nil).
+			requireStatus(t, http.StatusOK)).Total, 0)
+
+	// A malformed bound is a 400 on both lists, not an empty page.
+	for _, list := range []struct {
+		path  string
+		token string
+	}{
+		{"/api/buyer/orders", buyer.token},
+		{"/api/seller/orders", seller.token},
+	} {
+		res := ts.do(http.MethodGet, list.path+"?from=yesterday", list.token, nil).
+			requireStatus(t, http.StatusBadRequest)
+		requireEqual(t, "error", res.errorMessage(t), "from must be unix seconds")
+
+		res = ts.do(http.MethodGet, list.path+"?to=-5", list.token, nil).
+			requireStatus(t, http.StatusBadRequest)
+		requireEqual(t, "error", res.errorMessage(t), "to must be unix seconds")
+	}
+}
+
+// orderIDs projects the ids of an order page in the order the API returned.
+func orderIDs(orders []db.Order) []int64 {
+	ids := make([]int64, 0, len(orders))
+
+	for _, order := range orders {
+		ids = append(ids, order.ID)
+	}
+
+	return ids
 }
