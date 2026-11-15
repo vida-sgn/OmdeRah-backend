@@ -1,0 +1,9 @@
+# Compiled binary from `go build`
+omderah-backend.exe
+*.exe
+
+# SQLite database created on first run (see internal/db)
+omderah.db
+omderah.db-shm
+omderah.db-wal
+omderah.db-journal
