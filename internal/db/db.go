@@ -78,6 +78,50 @@ var schema = []string{
 		created_at INTEGER NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS otp_codes_phone_idx ON otp_codes (phone, used)`,
+	// supplier_registrations holds one onboarding dossier per seller account;
+	// each group of columns is written by one step of the wizard
+	// (app/(auth)/supplier-register/*).
+	`CREATE TABLE IF NOT EXISTS supplier_registrations (
+		id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id               INTEGER NOT NULL UNIQUE,
+		status                TEXT    NOT NULL DEFAULT 'draft'
+			CHECK (status IN ('draft', 'submitted', 'under_review', 'approved', 'rejected')),
+		legal_name            TEXT    NOT NULL DEFAULT '',
+		business_type         TEXT    NOT NULL DEFAULT '',
+		national_id           TEXT    NOT NULL DEFAULT '',
+		economic_code         TEXT    NOT NULL DEFAULT '',
+		chamber_reg_no        TEXT    NOT NULL DEFAULT '',
+		activity_field        TEXT    NOT NULL DEFAULT '',
+		representative_name   TEXT    NOT NULL DEFAULT '',
+		representative_role   TEXT    NOT NULL DEFAULT '',
+		representative_mobile TEXT    NOT NULL DEFAULT '',
+		landline              TEXT    NOT NULL DEFAULT '',
+		owner_name            TEXT    NOT NULL DEFAULT '',
+		owner_national_code   TEXT    NOT NULL DEFAULT '',
+		province              TEXT    NOT NULL DEFAULT '',
+		city                  TEXT    NOT NULL DEFAULT '',
+		address               TEXT    NOT NULL DEFAULT '',
+		warehouse_name        TEXT    NOT NULL DEFAULT '',
+		postal_code           TEXT    NOT NULL DEFAULT '',
+		warehouse_lat         REAL,
+		warehouse_lng         REAL,
+		submitted_at          INTEGER,
+		created_at            INTEGER NOT NULL,
+		updated_at            INTEGER NOT NULL
+	)`,
+	// registration_documents keeps the uploaded licence and ID card; the files
+	// themselves live in backend/uploads (gitignored).
+	`CREATE TABLE IF NOT EXISTS registration_documents (
+		id              INTEGER PRIMARY KEY AUTOINCREMENT,
+		registration_id INTEGER NOT NULL REFERENCES supplier_registrations (id) ON DELETE CASCADE,
+		doc_type        TEXT    NOT NULL
+			CHECK (doc_type IN ('business_license', 'national_id_card')),
+		file_path       TEXT    NOT NULL,
+		original_name   TEXT    NOT NULL,
+		uploaded_at     INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS registration_documents_registration_idx
+		ON registration_documents (registration_id, doc_type)`,
 }
 
 // Open opens (creating it when missing) the SQLite database at path, applies the

@@ -7,3 +7,6 @@ omderah.db
 omderah.db-shm
 omderah.db-wal
 omderah.db-journal
+
+# Files uploaded for a supplier registration (see api_registrations.go)
+uploads/

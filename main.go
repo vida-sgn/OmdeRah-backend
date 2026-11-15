@@ -27,6 +27,9 @@ const (
 	listenAddr = ":8080"
 	// defaultDatabasePath is relative to the backend/ directory.
 	defaultDatabasePath = "omderah.db"
+	// defaultUploadDir keeps the registration documents next to the database;
+	// it is gitignored and created on start.
+	defaultUploadDir = "uploads"
 	// allowedOrigin is the Next.js dev server.
 	allowedOrigin = "http://localhost:3000"
 
@@ -43,8 +46,9 @@ const (
 
 // server carries the dependencies shared by the HTTP handlers.
 type server struct {
-	store  *db.Store
-	tokens *auth.Tokens
+	store     *db.Store
+	tokens    *auth.Tokens
+	uploadDir string
 }
 
 func main() {
@@ -73,7 +77,15 @@ func run() error {
 		log.Print("JWT_SECRET is not set: falling back to the development secret, set JWT_SECRET in production")
 	}
 
-	srv := &server{store: store, tokens: auth.NewTokens(jwtSecret, tokenTTL)}
+	uploadDir := os.Getenv("OMDERAH_UPLOAD_DIR")
+	if uploadDir == "" {
+		uploadDir = defaultUploadDir
+	}
+	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
+		return fmt.Errorf("create upload directory %s: %w", uploadDir, err)
+	}
+
+	srv := &server{store: store, tokens: auth.NewTokens(jwtSecret, tokenTTL), uploadDir: uploadDir}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", srv.handleHealth)
@@ -85,6 +97,15 @@ func run() error {
 	mux.HandleFunc("POST /api/auth/send-otp", srv.handleSendOTP)
 	mux.HandleFunc("POST /api/auth/verify-otp", srv.handleVerifyOTP)
 	mux.Handle("GET /api/auth/me", srv.authRequired(http.HandlerFunc(srv.handleMe)))
+	// Supplier registration wizard: seller-only, one dossier per account.
+	mux.Handle("POST /api/supplier-registrations", srv.authRequired(http.HandlerFunc(srv.handleCreateRegistration)))
+	mux.Handle("GET /api/supplier-registrations/me", srv.authRequired(http.HandlerFunc(srv.handleMyRegistration)))
+	mux.Handle("GET /api/supplier-registrations/{id}", srv.authRequired(http.HandlerFunc(srv.handleRegistration)))
+	mux.Handle("PATCH /api/supplier-registrations/{id}/step1", srv.authRequired(http.HandlerFunc(srv.handleStep1)))
+	mux.Handle("PATCH /api/supplier-registrations/{id}/step2", srv.authRequired(http.HandlerFunc(srv.handleStep2)))
+	mux.Handle("PATCH /api/supplier-registrations/{id}/step3", srv.authRequired(http.HandlerFunc(srv.handleStep3)))
+	mux.Handle("POST /api/supplier-registrations/{id}/documents", srv.authRequired(http.HandlerFunc(srv.handleUploadDocument)))
+	mux.Handle("POST /api/supplier-registrations/{id}/submit", srv.authRequired(http.HandlerFunc(srv.handleSubmitRegistration)))
 
 	httpServer := &http.Server{
 		Addr:              listenAddr,
@@ -100,7 +121,7 @@ func run() error {
 
 	serveErr := make(chan error, 1)
 	go func() {
-		log.Printf("listening on http://localhost%s (database: %s)", listenAddr, databasePath)
+		log.Printf("listening on http://localhost%s (database: %s, uploads: %s)", listenAddr, databasePath, uploadDir)
 		serveErr <- httpServer.ListenAndServe()
 	}()
 
@@ -148,7 +169,7 @@ func withCORS(next http.Handler) http.Handler {
 
 		if r.Header.Get("Origin") == allowedOrigin {
 			w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 			w.Header().Set("Access-Control-Max-Age", "600")
 		}
