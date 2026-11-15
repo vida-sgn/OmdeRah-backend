@@ -1,7 +1,0 @@
-﻿backend/api_negotiations.go                    CRLF=0
-backend/main.go                                CRLF=0
-backend/README.md                              CRLF=0
-backend/internal/db/negotiations.go            CRLF=0
-backend/internal/db/registrations.go           CRLF=0
-app/(main)/product/page.tsx                    CRLF=0
-app/(dashboard)/seller/chat/page.tsx           CRLF=0

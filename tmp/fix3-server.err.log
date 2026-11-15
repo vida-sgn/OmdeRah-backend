@@ -1,2 +1,0 @@
-2026/11/15 20:12:02 JWT_SECRET is not set: falling back to the development secret, set JWT_SECRET in production
-2026/11/15 20:12:02 listening on http://localhost:8080 (database: omderah.db, uploads: uploads)
