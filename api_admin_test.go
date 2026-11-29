@@ -303,3 +303,30 @@ func TestAdminOrdersAndBuyRequestsOversight(t *testing.T) {
 		decode(t, &rfqResp)
 	requireEqual(t, "filtered buy requests", rfqResp.Total, 1)
 }
+
+func TestSeedAdminFromEnvAndPasswordLogin(t *testing.T) {
+	ts := newTestServer(t)
+
+	// 09120000000 is already seeded as the dev buyer; seedAdminFromEnv must
+	// promote it to admin and set the configured password hash.
+	t.Setenv("ADMIN_PHONE", "09120000000")
+	t.Setenv("ADMIN_PASSWORD", "Admin12345")
+
+	if err := seedAdminFromEnv(t.Context(), ts.server.store); err != nil {
+		t.Fatalf("seedAdminFromEnv: %v", err)
+	}
+
+	for _, phoneInput := range []string{"09120000000", "9120000000"} {
+		var resp authResponse
+		ts.do(http.MethodPost, "/api/auth/login", "", passwordLoginRequest{
+			Identifier: phoneInput,
+			Password:   "Admin12345",
+		}).requireStatus(t, http.StatusOK).decode(t, &resp)
+
+		requireEqual(t, "role for "+phoneInput, resp.User.Role, auth.RoleAdmin)
+		requireEqual(t, "phone for "+phoneInput, resp.User.Phone, "9120000000")
+
+		ts.do(http.MethodGet, "/api/admin/dashboard", resp.Token, nil).
+			requireStatus(t, http.StatusOK)
+	}
+}

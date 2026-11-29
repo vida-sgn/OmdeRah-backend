@@ -92,12 +92,16 @@ func (s *Store) UpsertUser(ctx context.Context, phone, role string, createdAt in
 	return s.UserByPhone(ctx, phone)
 }
 
-// EnsureAdminUser creates an active admin account when phone does not yet exist.
+// EnsureAdminUser creates or updates an active admin account for phone with the
+// given password hash.
 func (s *Store) EnsureAdminUser(ctx context.Context, phone, passwordHash string, createdAt int64) (User, error) {
 	const insert = `
 		INSERT INTO users (phone, password_hash, role, is_active, created_at)
 		VALUES (?, ?, 'admin', 1, ?)
-		ON CONFLICT (phone) DO NOTHING`
+		ON CONFLICT (phone) DO UPDATE SET
+			password_hash = excluded.password_hash,
+			role = 'admin',
+			is_active = 1`
 
 	if _, err := s.conn.ExecContext(ctx, insert, phone, passwordHash, createdAt); err != nil {
 		return User{}, fmt.Errorf("seed admin %q: %w", phone, err)
