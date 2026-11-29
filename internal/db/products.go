@@ -13,6 +13,12 @@ import (
 // The supplier is denormalised onto the row (name + location) because the
 // catalogue is a fixed seed; the suppliers table exists for the supplier
 // endpoints.
+const (
+	ProductStatusPending  = "pending"
+	ProductStatusApproved = "approved"
+	ProductStatusHidden   = "hidden"
+)
+
 type Product struct {
 	ID               int64  `json:"id"`
 	Title            string `json:"title"`
@@ -34,6 +40,7 @@ type Product struct {
 	// CreatedBy is the seller account that published the product through
 	// POST /api/seller/products; the seeded catalogue rows leave it null.
 	CreatedBy *int64 `json:"created_by"`
+	Status    string `json:"status"`
 }
 
 // NewProduct is the row POST /api/seller/products writes. The supplier fields
@@ -57,16 +64,18 @@ type NewProduct struct {
 // ProductQuery holds the supported list filters; the zero value means "no
 // filter" and the sort key falls back to "relevant".
 type ProductQuery struct {
-	Search      string
-	Province    string
-	Category    string
-	MinPrice    int64
-	MaxPrice    int64
-	MinOrder    int64
-	ReadyToShip bool
-	Sort        string
-	Limit       int
-	Offset      int
+	Search             string
+	Province           string
+	Category           string
+	Status             string
+	IncludeAllStatuses bool
+	MinPrice           int64
+	MaxPrice           int64
+	MinOrder           int64
+	ReadyToShip        bool
+	Sort               string
+	Limit              int
+	Offset             int
 }
 
 // Sort keys accepted by the products endpoint, mapped to fixed ORDER BY
@@ -82,7 +91,7 @@ var productSorts = map[string]string{
 // stays in sync with the SELECT.
 const productColumns = `id, title, supplier_name, supplier_location, province,
 	min_order_value, min_order_label, price_from, unit, badge, badge_variant,
-	image_url, rating_value, ready_to_ship, created_by, category`
+	image_url, rating_value, ready_to_ship, created_by, category, status`
 
 // Catalogue categories of the seeded rows, spelled exactly like the titles the
 // categories seeder writes, so GET /api/products?category= matches them.
@@ -236,6 +245,11 @@ func (q ProductQuery) conditions() (string, []any) {
 	if q.ReadyToShip {
 		builder.add("ready_to_ship = 1")
 	}
+	if q.Status != "" {
+		builder.add("status = ?", q.Status)
+	} else if !q.IncludeAllStatuses {
+		builder.add("status = ?", ProductStatusApproved)
+	}
 
 	return builder.where(), builder.args
 }
@@ -370,7 +384,7 @@ func scanProduct(row interface{ Scan(...any) error }) (Product, error) {
 		&product.ID, &product.Title, &product.SupplierName, &product.SupplierLocation, &product.Province,
 		&product.MinOrderValue, &product.MinOrderLabel, &product.PriceFrom, &product.Unit, &product.Badge,
 		&product.BadgeVariant, &product.ImageURL, &product.RatingValue, &product.ReadyToShip, &createdBy,
-		&product.Category,
+		&product.Category, &product.Status,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -420,10 +434,10 @@ func (s *Store) ProductFacets(ctx context.Context) (ProductFacets, error) {
 // productFacets groups the catalogue by one of the two facet columns; the
 // column is always a fixed literal of this file, never user input.
 func (s *Store) productFacets(ctx context.Context, column string) ([]Facet, error) {
-	query := `SELECT ` + column + `, COUNT(*) FROM products WHERE ` + column + ` <> ''
+	query := `SELECT ` + column + `, COUNT(*) FROM products WHERE status = ? AND ` + column + ` <> ''
 		GROUP BY ` + column + ` ORDER BY COUNT(*) DESC, ` + column + ` ASC`
 
-	rows, err := s.conn.QueryContext(ctx, query)
+	rows, err := s.conn.QueryContext(ctx, query, ProductStatusApproved)
 	if err != nil {
 		return nil, fmt.Errorf("query %s facets: %w", column, err)
 	}

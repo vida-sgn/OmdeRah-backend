@@ -20,6 +20,8 @@ import (
 
 	"omderah-backend/internal/auth"
 	"omderah-backend/internal/db"
+	"omderah-backend/internal/email"
+	"omderah-backend/internal/sms"
 )
 
 const (
@@ -46,9 +48,12 @@ const (
 
 // server carries the dependencies shared by the HTTP handlers.
 type server struct {
-	store     *db.Store
-	tokens    *auth.Tokens
-	uploadDir string
+	store      *db.Store
+	tokens     *auth.Tokens
+	sms        *sms.Service
+	email      *email.Service
+	appBaseURL string
+	uploadDir  string
 }
 
 func main() {
@@ -85,7 +90,35 @@ func run() error {
 		return fmt.Errorf("create upload directory %s: %w", uploadDir, err)
 	}
 
-	srv := &server{store: store, tokens: auth.NewTokens(jwtSecret, tokenTTL), uploadDir: uploadDir}
+	smsService, err := sms.NewFromEnv()
+	if err != nil {
+		return fmt.Errorf("configure sms service: %w", err)
+	}
+	log.Printf("sms provider: %s", smsService.ProviderName())
+
+	emailService, err := email.NewFromEnv()
+	if err != nil {
+		return fmt.Errorf("configure email service: %w", err)
+	}
+	log.Printf("email provider: %s", emailService.ProviderName())
+
+	appBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("APP_BASE_URL")), "/")
+	if appBaseURL == "" {
+		appBaseURL = allowedOrigin
+	}
+
+	if err := seedAdminFromEnv(context.Background(), store); err != nil {
+		return fmt.Errorf("seed admin account: %w", err)
+	}
+
+	srv := &server{
+		store:      store,
+		tokens:     auth.NewTokens(jwtSecret, tokenTTL),
+		sms:        smsService,
+		email:      emailService,
+		appBaseURL: appBaseURL,
+		uploadDir:  uploadDir,
+	}
 
 	mux := srv.routes()
 
@@ -179,6 +212,12 @@ func (s *server) routes() *http.ServeMux {
 	mux.Handle("GET /api/seller/report", s.authRequired(http.HandlerFunc(s.handleSellerReport)))
 	mux.HandleFunc("POST /api/auth/send-otp", s.handleSendOTP)
 	mux.HandleFunc("POST /api/auth/verify-otp", s.handleVerifyOTP)
+	mux.HandleFunc("POST /api/auth/login", s.handlePasswordLogin)
+	mux.Handle("POST /api/auth/set-password", s.authRequired(http.HandlerFunc(s.handleSetPassword)))
+	mux.HandleFunc("POST /api/auth/forgot-password", s.handleForgotPassword)
+	mux.HandleFunc("POST /api/auth/reset-password", s.handleResetPassword)
+	mux.Handle("POST /api/auth/send-email-verification", s.authRequired(http.HandlerFunc(s.handleSendEmailVerification)))
+	mux.HandleFunc("POST /api/auth/verify-email", s.handleVerifyEmail)
 	mux.Handle("GET /api/auth/me", s.authRequired(http.HandlerFunc(s.handleMe)))
 	// Supplier registration wizard: seller-only, one dossier per account.
 	mux.Handle("POST /api/supplier-registrations", s.authRequired(http.HandlerFunc(s.handleCreateRegistration)))
@@ -189,6 +228,22 @@ func (s *server) routes() *http.ServeMux {
 	mux.Handle("PATCH /api/supplier-registrations/{id}/step3", s.authRequired(http.HandlerFunc(s.handleStep3)))
 	mux.Handle("POST /api/supplier-registrations/{id}/documents", s.authRequired(http.HandlerFunc(s.handleUploadDocument)))
 	mux.Handle("POST /api/supplier-registrations/{id}/submit", s.authRequired(http.HandlerFunc(s.handleSubmitRegistration)))
+
+	// Admin panel (strictly RBAC-protected for role=admin).
+	mux.Handle("GET /api/admin/dashboard", s.adminRequired(http.HandlerFunc(s.handleAdminDashboard)))
+	mux.Handle("GET /api/admin/suppliers", s.adminRequired(http.HandlerFunc(s.handleAdminSuppliers)))
+	mux.Handle("GET /api/admin/suppliers/{id}", s.adminRequired(http.HandlerFunc(s.handleAdminSupplier)))
+	mux.Handle("PATCH /api/admin/suppliers/{id}/status", s.adminRequired(http.HandlerFunc(s.handleAdminSupplierStatus)))
+	mux.Handle("GET /api/admin/users", s.adminRequired(http.HandlerFunc(s.handleAdminUsers)))
+	mux.Handle("PATCH /api/admin/users/{id}/status", s.adminRequired(http.HandlerFunc(s.handleAdminUserStatus)))
+	mux.Handle("GET /api/admin/products", s.adminRequired(http.HandlerFunc(s.handleAdminProducts)))
+	mux.Handle("PATCH /api/admin/products/{id}/status", s.adminRequired(http.HandlerFunc(s.handleAdminProductStatus)))
+	mux.Handle("DELETE /api/admin/products/{id}", s.adminRequired(http.HandlerFunc(s.handleAdminDeleteProduct)))
+	mux.Handle("POST /api/admin/categories", s.adminRequired(http.HandlerFunc(s.handleAdminCreateCategory)))
+	mux.Handle("PATCH /api/admin/categories/{id}", s.adminRequired(http.HandlerFunc(s.handleAdminUpdateCategory)))
+	mux.Handle("DELETE /api/admin/categories/{id}", s.adminRequired(http.HandlerFunc(s.handleAdminDeleteCategory)))
+	mux.Handle("GET /api/admin/orders", s.adminRequired(http.HandlerFunc(s.handleAdminOrders)))
+	mux.Handle("GET /api/admin/buy-requests", s.adminRequired(http.HandlerFunc(s.handleAdminBuyRequests)))
 
 	return mux
 }
@@ -247,8 +302,69 @@ func (s *server) authRequired(next http.Handler) http.Handler {
 			return
 		}
 
-		next.ServeHTTP(w, r.WithContext(withClaims(r.Context(), claims)))
+		user, err := s.store.UserByID(r.Context(), claims.UserID)
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusUnauthorized, "invalid token")
+			return
+		}
+		if err != nil {
+			log.Printf("auth check user %d: %v", claims.UserID, err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		if !user.IsActive {
+			writeError(w, http.StatusForbidden, "account is suspended")
+			return
+		}
+
+		liveClaims := *claims
+		liveClaims.Role = user.Role
+
+		next.ServeHTTP(w, r.WithContext(withClaims(r.Context(), &liveClaims)))
 	})
+}
+
+// adminRequired enforces that the authenticated caller holds the admin role.
+func (s *server) adminRequired(next http.Handler) http.Handler {
+	return s.authRequired(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claims, ok := claimsFrom(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "missing bearer token")
+			return
+		}
+		if claims.Role != auth.RoleAdmin {
+			writeError(w, http.StatusForbidden, "admin access required")
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	}))
+}
+
+func seedAdminFromEnv(ctx context.Context, store *db.Store) error {
+	rawPhone := strings.TrimSpace(os.Getenv("ADMIN_PHONE"))
+	rawPassword := os.Getenv("ADMIN_PASSWORD")
+	if rawPhone == "" && rawPassword == "" {
+		return nil
+	}
+	if rawPhone == "" || rawPassword == "" {
+		return errors.New("both ADMIN_PHONE and ADMIN_PASSWORD must be set together")
+	}
+
+	phone, ok := auth.NormalizePhone(rawPhone)
+	if !ok {
+		return fmt.Errorf("invalid ADMIN_PHONE %q", rawPhone)
+	}
+	hash, err := auth.HashPassword(rawPassword)
+	if err != nil {
+		return fmt.Errorf("invalid ADMIN_PASSWORD: %w", err)
+	}
+
+	if _, err := store.EnsureAdminUser(ctx, phone, hash, time.Now().Unix()); err != nil {
+		return err
+	}
+	log.Printf("admin seed ensured for %s", phone)
+	return nil
 }
 
 // bearerToken extracts the credentials of an "Authorization: Bearer <token>"

@@ -15,6 +15,7 @@ const (
 	RegistrationUnderReview = "under_review"
 	RegistrationApproved    = "approved"
 	RegistrationRejected    = "rejected"
+	RegistrationSuspended   = "suspended"
 )
 
 // Document slots of the legal-status step
@@ -73,6 +74,10 @@ type Registration struct {
 	// TrackingCode is the reference the applicant quotes to support
 	// ("OMD-1405-000001"); it is stamped on submit and stays empty on a draft.
 	TrackingCode string `json:"tracking_code"`
+
+	StatusReason string `json:"status_reason,omitempty"`
+	ReviewedAt   *int64 `json:"reviewed_at,omitempty"`
+	ReviewedBy   *int64 `json:"reviewed_by,omitempty"`
 
 	SubmittedAt *int64 `json:"submitted_at"`
 	CreatedAt   int64  `json:"created_at"`
@@ -134,7 +139,7 @@ const registrationColumns = `id, user_id, status,
 	activity_field, representative_name, representative_role, representative_mobile, landline,
 	owner_name, owner_national_code,
 	province, city, address, warehouse_name, postal_code, warehouse_lat, warehouse_lng,
-	tracking_code, submitted_at, created_at, updated_at`
+	tracking_code, status_reason, reviewed_at, reviewed_by, submitted_at, created_at, updated_at`
 
 // documentColumns is the scan order of the document queries.
 const documentColumns = `id, registration_id, doc_type, file_path, original_name, uploaded_at`
@@ -442,6 +447,8 @@ func scanRegistration(row interface{ Scan(...any) error }) (Registration, error)
 		registration Registration
 		latitude     sql.NullFloat64
 		longitude    sql.NullFloat64
+		reviewedAt   sql.NullInt64
+		reviewedBy   sql.NullInt64
 		submittedAt  sql.NullInt64
 	)
 
@@ -456,6 +463,7 @@ func scanRegistration(row interface{ Scan(...any) error }) (Registration, error)
 		&registration.WarehouseName, &registration.PostalCode,
 		&latitude, &longitude,
 		&registration.TrackingCode,
+		&registration.StatusReason, &reviewedAt, &reviewedBy,
 		&submittedAt, &registration.CreatedAt, &registration.UpdatedAt,
 	)
 	if err != nil {
@@ -470,6 +478,12 @@ func scanRegistration(row interface{ Scan(...any) error }) (Registration, error)
 	}
 	if longitude.Valid {
 		registration.WarehouseLng = &longitude.Float64
+	}
+	if reviewedAt.Valid {
+		registration.ReviewedAt = &reviewedAt.Int64
+	}
+	if reviewedBy.Valid {
+		registration.ReviewedBy = &reviewedBy.Int64
 	}
 	if submittedAt.Valid {
 		registration.SubmittedAt = &submittedAt.Int64

@@ -134,11 +134,11 @@ func (s *Store) Supplier(ctx context.Context, id int64) (SupplierDetail, error) 
 	return SupplierDetail{Supplier: supplier, Products: products}, nil
 }
 
-// productsBySupplier returns every product of one supplier, in catalogue order.
+// productsBySupplier returns every approved product of one supplier, in catalogue order.
 func (s *Store) productsBySupplier(ctx context.Context, supplierName string) ([]Product, error) {
-	query := "SELECT " + productColumns + " FROM products WHERE supplier_name = ? ORDER BY id"
+	query := "SELECT " + productColumns + " FROM products WHERE supplier_name = ? AND status = ? ORDER BY id"
 
-	rows, err := s.conn.QueryContext(ctx, query, supplierName)
+	rows, err := s.conn.QueryContext(ctx, query, supplierName, ProductStatusApproved)
 	if err != nil {
 		return nil, fmt.Errorf("query products of %q: %w", supplierName, err)
 	}

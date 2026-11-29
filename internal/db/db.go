@@ -57,7 +57,9 @@ var schema = []string{
 		-- through POST /api/seller/products; the seeded catalogue keeps NULL.
 		-- Databases created before this column existed get it from
 		-- ensureProductOwner.
-		created_by        INTEGER
+		created_by        INTEGER,
+		status            TEXT    NOT NULL DEFAULT 'approved'
+			CHECK (status IN ('pending', 'approved', 'hidden'))
 	)`,
 	`CREATE INDEX IF NOT EXISTS products_province_idx ON products (province)`,
 	`CREATE INDEX IF NOT EXISTS products_price_idx ON products (price_from)`,
@@ -76,12 +78,16 @@ var schema = []string{
 		province       TEXT    NOT NULL DEFAULT '',
 		city           TEXT    NOT NULL DEFAULT ''
 	)`,
-	// users are created by a successful OTP login, never by a password.
+	// users holds marketplace buyer, seller, and admin accounts.
 	`CREATE TABLE IF NOT EXISTS users (
-		id         INTEGER PRIMARY KEY AUTOINCREMENT,
-		phone      TEXT    NOT NULL UNIQUE,
-		role       TEXT    NOT NULL CHECK (role IN ('buyer', 'seller')),
-		created_at INTEGER NOT NULL
+		id                INTEGER PRIMARY KEY AUTOINCREMENT,
+		phone             TEXT    NOT NULL UNIQUE,
+		email             TEXT    NOT NULL DEFAULT '',
+		password_hash     TEXT    NOT NULL DEFAULT '',
+		email_verified_at INTEGER,
+		role              TEXT    NOT NULL CHECK (role IN ('buyer', 'seller', 'admin')),
+		is_active         INTEGER NOT NULL DEFAULT 1,
+		created_at        INTEGER NOT NULL
 	)`,
 	// otp_codes keeps the login codes; timestamps are unix seconds.
 	`CREATE TABLE IF NOT EXISTS otp_codes (
@@ -95,6 +101,20 @@ var schema = []string{
 		created_at INTEGER NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS otp_codes_phone_idx ON otp_codes (phone, used)`,
+	// auth_tokens holds hashed single-use tokens for email verification and
+	// password reset flows.
+	`CREATE TABLE IF NOT EXISTS auth_tokens (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id      INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+		token_hash   TEXT    NOT NULL UNIQUE,
+		purpose      TEXT    NOT NULL CHECK (purpose IN ('email_verify', 'password_reset')),
+		target_email TEXT    NOT NULL DEFAULT '',
+		expires_at   INTEGER NOT NULL,
+		used_at      INTEGER,
+		created_at   INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS auth_tokens_user_purpose_idx
+		ON auth_tokens (user_id, purpose, used_at)`,
 	// supplier_registrations holds one onboarding dossier per seller account;
 	// each group of columns is written by one step of the wizard
 	// (app/(auth)/supplier-register/*).
@@ -102,7 +122,7 @@ var schema = []string{
 		id                    INTEGER PRIMARY KEY AUTOINCREMENT,
 		user_id               INTEGER NOT NULL UNIQUE,
 		status                TEXT    NOT NULL DEFAULT 'draft'
-			CHECK (status IN ('draft', 'submitted', 'under_review', 'approved', 'rejected')),
+			CHECK (status IN ('draft', 'submitted', 'under_review', 'approved', 'rejected', 'suspended')),
 		legal_name            TEXT    NOT NULL DEFAULT '',
 		business_type         TEXT    NOT NULL DEFAULT '',
 		national_id           TEXT    NOT NULL DEFAULT '',
@@ -127,6 +147,9 @@ var schema = []string{
 		-- draft. Databases created before this column existed get it from
 		-- ensureRegistrationTracking.
 		tracking_code         TEXT    NOT NULL DEFAULT '',
+		status_reason         TEXT    NOT NULL DEFAULT '',
+		reviewed_at           INTEGER,
+		reviewed_by           INTEGER,
 		submitted_at          INTEGER,
 		created_at            INTEGER NOT NULL,
 		updated_at            INTEGER NOT NULL
@@ -345,6 +368,24 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 
+	// Phase 2 auth columns on users (email, password_hash, email_verified_at).
+	if err := ensureUserAuthColumns(ctx, tx); err != nil {
+		return err
+	}
+
+	// Phase 3 admin migrations: user active flag + admin role CHECK,
+	// supplier_registrations moderation columns + suspended CHECK, and
+	// products moderation status.
+	if err := ensureUsersAdminMigration(ctx, tx); err != nil {
+		return err
+	}
+	if err := ensureRegistrationAdminMigration(ctx, tx); err != nil {
+		return err
+	}
+	if err := ensureProductModeration(ctx, tx); err != nil {
+		return err
+	}
+
 	seeders := []func(context.Context, *sql.Tx) error{ensureCategories, ensureProducts, ensureSuppliers}
 	for _, seed := range seeders {
 		if err := seed(ctx, tx); err != nil {
@@ -494,6 +535,194 @@ func ensureOrderNegotiation(ctx context.Context, tx *sql.Tx) error {
 	}
 
 	return nil
+}
+
+// ensureUserAuthColumns adds email, password_hash, and email_verified_at columns
+// to existing users tables and indexes non-empty email addresses uniquely.
+func ensureUserAuthColumns(ctx context.Context, tx *sql.Tx) error {
+	columns := []columnDef{
+		{"email", "ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''"},
+		{"password_hash", "ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''"},
+		{"email_verified_at", "ALTER TABLE users ADD COLUMN email_verified_at INTEGER"},
+	}
+
+	if err := ensureColumns(ctx, tx, "users", columns); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`CREATE UNIQUE INDEX IF NOT EXISTS users_email_idx ON users (email) WHERE email <> ''`,
+	); err != nil {
+		return fmt.Errorf("index users.email: %w", err)
+	}
+
+	return nil
+}
+
+// ensureUsersAdminMigration adds users.is_active and safely rebuilds legacy
+// users tables whose CHECK constraint did not yet permit the 'admin' role.
+func ensureUsersAdminMigration(ctx context.Context, tx *sql.Tx) error {
+	if err := ensureColumns(ctx, tx, "users", []columnDef{
+		{"is_active", "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1"},
+	}); err != nil {
+		return err
+	}
+
+	ddl, err := tableCreateSQL(ctx, tx, "users")
+	if err != nil {
+		return err
+	}
+	if strings.Contains(ddl, "'admin'") {
+		return nil
+	}
+
+	const rebuild = `
+		CREATE TABLE users_new (
+			id                INTEGER PRIMARY KEY AUTOINCREMENT,
+			phone             TEXT    NOT NULL UNIQUE,
+			email             TEXT    NOT NULL DEFAULT '',
+			password_hash     TEXT    NOT NULL DEFAULT '',
+			email_verified_at INTEGER,
+			role              TEXT    NOT NULL CHECK (role IN ('buyer', 'seller', 'admin')),
+			is_active         INTEGER NOT NULL DEFAULT 1,
+			created_at        INTEGER NOT NULL
+		);
+		INSERT INTO users_new (id, phone, email, password_hash, email_verified_at, role, is_active, created_at)
+		SELECT id, phone, email, password_hash, email_verified_at, role, is_active, created_at FROM users;
+		DROP TABLE users;
+		ALTER TABLE users_new RENAME TO users;
+		CREATE UNIQUE INDEX IF NOT EXISTS users_email_idx ON users (email) WHERE email <> '';`
+
+	if _, err := tx.ExecContext(ctx, rebuild); err != nil {
+		return fmt.Errorf("rebuild users table for admin role: %w", err)
+	}
+	return nil
+}
+
+// ensureRegistrationAdminMigration adds moderation fields to supplier_registrations
+// and safely rebuilds legacy tables to allow the 'suspended' status.
+func ensureRegistrationAdminMigration(ctx context.Context, tx *sql.Tx) error {
+	if err := ensureColumns(ctx, tx, "supplier_registrations", []columnDef{
+		{"status_reason", "ALTER TABLE supplier_registrations ADD COLUMN status_reason TEXT NOT NULL DEFAULT ''"},
+		{"reviewed_at", "ALTER TABLE supplier_registrations ADD COLUMN reviewed_at INTEGER"},
+		{"reviewed_by", "ALTER TABLE supplier_registrations ADD COLUMN reviewed_by INTEGER"},
+	}); err != nil {
+		return err
+	}
+
+	ddl, err := tableCreateSQL(ctx, tx, "supplier_registrations")
+	if err != nil {
+		return err
+	}
+	if strings.Contains(ddl, "'suspended'") {
+		return nil
+	}
+
+	const rebuild = `
+		CREATE TABLE supplier_registrations_new (
+			id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id               INTEGER NOT NULL UNIQUE,
+			status                TEXT    NOT NULL DEFAULT 'draft'
+				CHECK (status IN ('draft', 'submitted', 'under_review', 'approved', 'rejected', 'suspended')),
+			legal_name            TEXT    NOT NULL DEFAULT '',
+			business_type         TEXT    NOT NULL DEFAULT '',
+			national_id           TEXT    NOT NULL DEFAULT '',
+			economic_code         TEXT    NOT NULL DEFAULT '',
+			chamber_reg_no        TEXT    NOT NULL DEFAULT '',
+			activity_field        TEXT    NOT NULL DEFAULT '',
+			representative_name   TEXT    NOT NULL DEFAULT '',
+			representative_role   TEXT    NOT NULL DEFAULT '',
+			representative_mobile TEXT    NOT NULL DEFAULT '',
+			landline              TEXT    NOT NULL DEFAULT '',
+			owner_name            TEXT    NOT NULL DEFAULT '',
+			owner_national_code   TEXT    NOT NULL DEFAULT '',
+			province              TEXT    NOT NULL DEFAULT '',
+			city                  TEXT    NOT NULL DEFAULT '',
+			address               TEXT    NOT NULL DEFAULT '',
+			warehouse_name        TEXT    NOT NULL DEFAULT '',
+			postal_code           TEXT    NOT NULL DEFAULT '',
+			warehouse_lat         REAL,
+			warehouse_lng         REAL,
+			tracking_code         TEXT    NOT NULL DEFAULT '',
+			status_reason         TEXT    NOT NULL DEFAULT '',
+			reviewed_at           INTEGER,
+			reviewed_by           INTEGER,
+			submitted_at          INTEGER,
+			created_at            INTEGER NOT NULL,
+			updated_at            INTEGER NOT NULL
+		);
+		INSERT INTO supplier_registrations_new (
+			id, user_id, status, legal_name, business_type, national_id, economic_code,
+			chamber_reg_no, activity_field, representative_name, representative_role,
+			representative_mobile, landline, owner_name, owner_national_code,
+			province, city, address, warehouse_name, postal_code, warehouse_lat,
+			warehouse_lng, tracking_code, status_reason, reviewed_at, reviewed_by,
+			submitted_at, created_at, updated_at
+		)
+		SELECT
+			id, user_id, status, legal_name, business_type, national_id, economic_code,
+			chamber_reg_no, activity_field, representative_name, representative_role,
+			representative_mobile, landline, owner_name, owner_national_code,
+			province, city, address, warehouse_name, postal_code, warehouse_lat,
+			warehouse_lng, tracking_code, status_reason, reviewed_at, reviewed_by,
+			submitted_at, created_at, updated_at
+		FROM supplier_registrations;
+		DROP TABLE supplier_registrations;
+		ALTER TABLE supplier_registrations_new RENAME TO supplier_registrations;`
+
+	if _, err := tx.ExecContext(ctx, rebuild); err != nil {
+		return fmt.Errorf("rebuild supplier_registrations table: %w", err)
+	}
+	return nil
+}
+
+// ensureProductModeration adds products.status to existing tables and indexes it.
+func ensureProductModeration(ctx context.Context, tx *sql.Tx) error {
+	if err := ensureColumns(ctx, tx, "products", []columnDef{
+		{"status", "ALTER TABLE products ADD COLUMN status TEXT NOT NULL DEFAULT 'approved'"},
+	}); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`CREATE INDEX IF NOT EXISTS products_status_idx ON products (status)`,
+	); err != nil {
+		return fmt.Errorf("index products.status: %w", err)
+	}
+
+	return nil
+}
+
+type columnDef struct {
+	name string
+	ddl  string
+}
+
+func ensureColumns(ctx context.Context, tx *sql.Tx, table string, columns []columnDef) error {
+	for _, col := range columns {
+		hasColumn, err := tableHasColumn(ctx, tx, table, col.name)
+		if err != nil {
+			return err
+		}
+		if !hasColumn {
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return fmt.Errorf("add %s.%s: %w", table, col.name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func tableCreateSQL(ctx context.Context, tx *sql.Tx, table string) (string, error) {
+	var ddl sql.NullString
+	err := tx.QueryRowContext(ctx,
+		`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`,
+		table,
+	).Scan(&ddl)
+	if err != nil {
+		return "", fmt.Errorf("inspect %s schema: %w", table, err)
+	}
+	return ddl.String, nil
 }
 
 // tableHasColumn reports whether table already carries column.

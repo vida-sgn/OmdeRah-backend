@@ -16,10 +16,12 @@ import (
 // environment variable.
 const DevSecret = "dev-secret-change-me"
 
-// Account roles accepted by the OTP flow.
+// Account roles in the marketplace.
+// ValidRole intentionally permits only buyer and seller for public OTP signup.
 const (
 	RoleBuyer  = "buyer"
 	RoleSeller = "seller"
+	RoleAdmin  = "admin"
 )
 
 // RoleSupplier is the role id the login form's tabs use
@@ -97,7 +99,7 @@ func CanonicalRole(role string) string {
 	return role
 }
 
-// ValidRole reports whether role is a supported account role.
+// ValidRole reports whether role is a supported self-signup role (buyer or seller).
 func ValidRole(role string) bool {
 	switch role {
 	case RoleBuyer, RoleSeller:
@@ -105,6 +107,11 @@ func ValidRole(role string) bool {
 	default:
 		return false
 	}
+}
+
+// ValidAccountRole reports whether role is any valid stored account role.
+func ValidAccountRole(role string) bool {
+	return ValidRole(role) || role == RoleAdmin
 }
 
 // NormalizePhone mirrors the frontend (lib/format.ts onlyDigits plus

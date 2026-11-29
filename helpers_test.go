@@ -12,9 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"omderah-backend/internal/auth"
 	"omderah-backend/internal/db"
+	"omderah-backend/internal/email"
+	"omderah-backend/internal/sms"
 )
 
 // The seeded development accounts of internal/db. Both are created by the
@@ -27,10 +30,12 @@ const (
 // testServer is one handler set over a private database and upload directory.
 // Every test builds its own, so no test ever sees another test's rows.
 type testServer struct {
-	t       *testing.T
-	server  *server
-	handler http.Handler
-	phones  int
+	t            *testing.T
+	server       *server
+	handler      http.Handler
+	smsConsole   *sms.ConsoleAdapter
+	emailConsole *email.ConsoleAdapter
+	phones       int
 }
 
 // newTestServer opens a fresh database in t.TempDir() and serves the real
@@ -61,13 +66,25 @@ func newTestServer(t *testing.T) *testServer {
 		t.Fatalf("create test upload directory: %v", err)
 	}
 
+	smsConsole := sms.NewConsoleAdapter()
+	emailConsole := email.NewConsoleAdapter()
+
 	api := &server{
-		store:     store,
-		tokens:    auth.NewTokens(os.Getenv("JWT_SECRET"), tokenTTL),
-		uploadDir: uploadDir,
+		store:      store,
+		tokens:     auth.NewTokens(os.Getenv("JWT_SECRET"), tokenTTL),
+		sms:        sms.NewService(smsConsole),
+		email:      email.NewService(emailConsole),
+		appBaseURL: allowedOrigin,
+		uploadDir:  uploadDir,
 	}
 
-	return &testServer{t: t, server: api, handler: withCORS(api.routes())}
+	return &testServer{
+		t:            t,
+		server:       api,
+		handler:      withCORS(api.routes()),
+		smsConsole:   smsConsole,
+		emailConsole: emailConsole,
+	}
 }
 
 // uploads is the private upload directory of the test server.
@@ -116,6 +133,41 @@ func (ts *testServer) freshSeller() testSession {
 
 	ts.phones++
 	return ts.login(fmt.Sprintf("0913%07d", ts.phones), auth.RoleSeller)
+}
+
+// freshAdmin seeds and logs in a new admin account for RBAC tests.
+func (ts *testServer) freshAdmin() testSession {
+	ts.t.Helper()
+
+	ts.phones++
+	rawPhone := fmt.Sprintf("0919%07d", ts.phones)
+	phone, ok := auth.NormalizePhone(rawPhone)
+	if !ok {
+		ts.t.Fatalf("normalize admin phone %q", rawPhone)
+	}
+
+	const adminPass = "AdminPass123"
+	hash, err := auth.HashPassword(adminPass)
+	if err != nil {
+		ts.t.Fatalf("hash admin password: %v", err)
+	}
+
+	user, err := ts.server.store.EnsureAdminUser(ts.t.Context(), phone, hash, time.Now().Unix())
+	if err != nil {
+		ts.t.Fatalf("seed admin user: %v", err)
+	}
+
+	var resp authResponse
+	ts.do(http.MethodPost, "/api/auth/login", "", passwordLoginRequest{
+		Phone:    rawPhone,
+		Password: adminPass,
+	}).requireStatus(ts.t, http.StatusOK).decode(ts.t, &resp)
+
+	if resp.User.ID != user.ID || resp.User.Role != auth.RoleAdmin {
+		ts.t.Fatalf("unexpected admin login response: %+v", resp.User)
+	}
+
+	return testSession{token: resp.Token, user: resp.User}
 }
 
 // seedBuyerSession logs the seeded dev buyer in; it owns the seeded buy requests

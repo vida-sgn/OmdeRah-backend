@@ -277,3 +277,261 @@ func (ts *testServer) requestCode(t *testing.T, phone string) string {
 
 	return otp.DevCode
 }
+
+func TestPasswordSetChangeAndLogin(t *testing.T) {
+	ts := newTestServer(t)
+	buyer := ts.freshBuyer()
+
+	// Without a password set, password login must fail with 401.
+	res := ts.do(http.MethodPost, "/api/auth/login", "", passwordLoginRequest{
+		Phone:    buyer.user.Phone,
+		Password: "Password123",
+	}).requireStatus(t, http.StatusUnauthorized)
+	requireEqual(t, "error", res.errorMessage(t), "invalid credentials")
+
+	// Enforce minimum password length (8 characters).
+	res = ts.do(http.MethodPost, "/api/auth/set-password", buyer.token, setPasswordRequest{
+		NewPassword: "short",
+	}).requireStatus(t, http.StatusBadRequest)
+	requireEqual(t, "error", res.errorMessage(t), auth.ErrPasswordTooShort.Error())
+
+	// Initial password setup after OTP signup does not require current_password.
+	ts.do(http.MethodPost, "/api/auth/set-password", buyer.token, setPasswordRequest{
+		NewPassword: "Password123",
+	}).requireStatus(t, http.StatusOK)
+
+	// /me now reports has_password=true.
+	var me userResponse
+	ts.do(http.MethodGet, "/api/auth/me", buyer.token, nil).
+		requireStatus(t, http.StatusOK).
+		decode(t, &me)
+	requireEqual(t, "has_password", me.HasPassword, true)
+
+	// Login with phone + password succeeds (including formatted Persian digits).
+	var loginResp authResponse
+	ts.do(http.MethodPost, "/api/auth/login", "", passwordLoginRequest{
+		Phone:    "0" + buyer.user.Phone,
+		Password: "Password123",
+	}).requireStatus(t, http.StatusOK).decode(t, &loginResp)
+	requireEqual(t, "login user id", loginResp.User.ID, buyer.user.ID)
+
+	// Wrong password is rejected.
+	res = ts.do(http.MethodPost, "/api/auth/login", "", passwordLoginRequest{
+		Identifier: buyer.user.Phone,
+		Password:   "WrongPass123",
+	}).requireStatus(t, http.StatusUnauthorized)
+	requireEqual(t, "error", res.errorMessage(t), "invalid credentials")
+
+	// Changing an existing password requires valid current_password.
+	res = ts.do(http.MethodPost, "/api/auth/set-password", buyer.token, setPasswordRequest{
+		CurrentPassword: "WrongCurrent",
+		NewPassword:     "NewPassword123",
+	}).requireStatus(t, http.StatusUnauthorized)
+	requireEqual(t, "error", res.errorMessage(t), "invalid current password")
+
+	ts.do(http.MethodPost, "/api/auth/set-password", buyer.token, setPasswordRequest{
+		CurrentPassword: "Password123",
+		NewPassword:     "NewPassword123",
+	}).requireStatus(t, http.StatusOK)
+
+	// Old password fails; new password succeeds.
+	ts.do(http.MethodPost, "/api/auth/login", "", passwordLoginRequest{
+		Identifier: buyer.user.Phone,
+		Password:   "Password123",
+	}).requireStatus(t, http.StatusUnauthorized)
+
+	ts.do(http.MethodPost, "/api/auth/login", "", passwordLoginRequest{
+		Identifier: buyer.user.Phone,
+		Password:   "NewPassword123",
+	}).requireStatus(t, http.StatusOK)
+}
+
+func TestEmailVerificationAndEmailLogin(t *testing.T) {
+	ts := newTestServer(t)
+	buyer := ts.freshBuyer()
+	other := ts.freshBuyer()
+
+	// Set a password so we can also test login with email afterwards.
+	ts.do(http.MethodPost, "/api/auth/set-password", buyer.token, setPasswordRequest{
+		NewPassword: "Password123",
+	}).requireStatus(t, http.StatusOK)
+
+	// Reject invalid email address.
+	res := ts.do(http.MethodPost, "/api/auth/send-email-verification", buyer.token, sendEmailVerificationRequest{
+		Email: "not-an-email",
+	}).requireStatus(t, http.StatusBadRequest)
+	requireEqual(t, "error", res.errorMessage(t), "invalid email address")
+
+	// Send verification email.
+	var sendResp sendEmailVerificationResponse
+	ts.do(http.MethodPost, "/api/auth/send-email-verification", buyer.token, sendEmailVerificationRequest{
+		Email: "Buyer@Omderah.ir",
+	}).requireStatus(t, http.StatusOK).decode(t, &sendResp)
+	requireEqual(t, "normalized email", sendResp.Email, "buyer@omderah.ir")
+	if sendResp.DevToken == "" {
+		t.Fatal("expected dev_token when console email adapter is active")
+	}
+
+	sentEmails := ts.emailConsole.Sent()
+	if len(sentEmails) != 1 || sentEmails[0].To != "buyer@omderah.ir" {
+		t.Fatalf("unexpected sent emails: %+v", sentEmails)
+	}
+	if !strings.Contains(sentEmails[0].Body, sendResp.DevToken) {
+		t.Fatalf("verification email body missing token: %q", sentEmails[0].Body)
+	}
+
+	// Another user cannot claim the same email.
+	res = ts.do(http.MethodPost, "/api/auth/send-email-verification", other.token, sendEmailVerificationRequest{
+		Email: "buyer@omderah.ir",
+	}).requireStatus(t, http.StatusConflict)
+	requireEqual(t, "error", res.errorMessage(t), "email is already in use")
+
+	// Verify email using token.
+	var verifyResp struct {
+		Message string       `json:"message"`
+		User    userResponse `json:"user"`
+	}
+	ts.do(http.MethodPost, "/api/auth/verify-email", "", verifyEmailRequest{
+		Token: sendResp.DevToken,
+	}).requireStatus(t, http.StatusOK).decode(t, &verifyResp)
+	requireEqual(t, "verified email", verifyResp.User.Email, "buyer@omderah.ir")
+	requireEqual(t, "email_verified", verifyResp.User.EmailVerified, true)
+
+	// Reusing the same token fails.
+	ts.do(http.MethodPost, "/api/auth/verify-email", "", verifyEmailRequest{
+		Token: sendResp.DevToken,
+	}).requireStatus(t, http.StatusBadRequest)
+
+	// Login with email + password succeeds.
+	var loginResp authResponse
+	ts.do(http.MethodPost, "/api/auth/login", "", passwordLoginRequest{
+		Email:    "BUYER@OMDERAH.IR",
+		Password: "Password123",
+	}).requireStatus(t, http.StatusOK).decode(t, &loginResp)
+	requireEqual(t, "email login user id", loginResp.User.ID, buyer.user.ID)
+	requireEqual(t, "email login verified", loginResp.User.EmailVerified, true)
+
+	// Resending verification for an already verified email is rejected.
+	res = ts.do(http.MethodPost, "/api/auth/send-email-verification", buyer.token, sendEmailVerificationRequest{
+		Email: "buyer@omderah.ir",
+	}).requireStatus(t, http.StatusBadRequest)
+	requireEqual(t, "error", res.errorMessage(t), "email is already verified")
+}
+
+func TestForgotAndResetPasswordFlow(t *testing.T) {
+	ts := newTestServer(t)
+	buyer := ts.freshBuyer()
+
+	// Attach and verify an email on buyer.
+	var sendResp sendEmailVerificationResponse
+	ts.do(http.MethodPost, "/api/auth/send-email-verification", buyer.token, sendEmailVerificationRequest{
+		Email: "reset@omderah.ir",
+	}).requireStatus(t, http.StatusOK).decode(t, &sendResp)
+	ts.do(http.MethodPost, "/api/auth/verify-email", "", verifyEmailRequest{
+		Token: sendResp.DevToken,
+	}).requireStatus(t, http.StatusOK)
+
+	// Unknown email returns generic 200 (no user enumeration), and sends no email.
+	unknownRes := ts.do(http.MethodPost, "/api/auth/forgot-password", "", forgotPasswordRequest{
+		Email: "nobody@omderah.ir",
+	}).requireStatus(t, http.StatusOK)
+
+	// Existing email returns the exact same generic 200 payload.
+	knownRes := ts.do(http.MethodPost, "/api/auth/forgot-password", "", forgotPasswordRequest{
+		Email: "reset@omderah.ir",
+	}).requireStatus(t, http.StatusOK)
+
+	if string(unknownRes.body) != string(knownRes.body) {
+		t.Fatalf("forgot-password response differs for unknown vs known account: %q vs %q",
+			string(unknownRes.body), string(knownRes.body))
+	}
+
+	sent := ts.emailConsole.Sent()
+	// Email 0 was verification; email 1 must be password reset.
+	if len(sent) != 2 || sent[1].To != "reset@omderah.ir" {
+		t.Fatalf("expected 2 emails (verify + reset), got %+v", sent)
+	}
+
+	tokenIdx := strings.Index(sent[1].Body, "Token: ")
+	if tokenIdx < 0 {
+		t.Fatalf("reset email missing Token line: %q", sent[1].Body)
+	}
+	resetToken := strings.TrimSpace(sent[1].Body[tokenIdx+len("Token: "):])
+
+	// Enforce min password length on reset.
+	ts.do(http.MethodPost, "/api/auth/reset-password", "", resetPasswordRequest{
+		Token:       resetToken,
+		NewPassword: "123",
+	}).requireStatus(t, http.StatusBadRequest)
+
+	// Complete password reset.
+	ts.do(http.MethodPost, "/api/auth/reset-password", "", resetPasswordRequest{
+		Token:       resetToken,
+		NewPassword: "ResetPassword99",
+	}).requireStatus(t, http.StatusOK)
+
+	// Reset token cannot be reused.
+	ts.do(http.MethodPost, "/api/auth/reset-password", "", resetPasswordRequest{
+		Token:       resetToken,
+		NewPassword: "AnotherPassword99",
+	}).requireStatus(t, http.StatusBadRequest)
+
+	// Login with the newly reset password works.
+	var loginResp authResponse
+	ts.do(http.MethodPost, "/api/auth/login", "", passwordLoginRequest{
+		Email:    "reset@omderah.ir",
+		Password: "ResetPassword99",
+	}).requireStatus(t, http.StatusOK).decode(t, &loginResp)
+	requireEqual(t, "reset login user id", loginResp.User.ID, buyer.user.ID)
+
+	// Forgot-password for an SMS-only user (no email) dispatches via SMS.
+	smsOnly := ts.freshSeller()
+	beforeSMS := len(ts.smsConsole.Sent())
+	ts.do(http.MethodPost, "/api/auth/forgot-password", "", forgotPasswordRequest{
+		Phone: "0" + smsOnly.user.Phone,
+	}).requireStatus(t, http.StatusOK)
+
+	afterSMS := ts.smsConsole.Sent()
+	if len(afterSMS) != beforeSMS+1 || afterSMS[len(afterSMS)-1].Kind != "message" {
+		t.Fatalf("expected SMS reset message, got %+v", afterSMS)
+	}
+}
+
+func TestExpiredAuthTokensReturnGone(t *testing.T) {
+	ts := newTestServer(t)
+	buyer := ts.freshBuyer()
+
+	expiredRaw := "expired-raw-token"
+	past := time.Now().Add(-time.Hour)
+	if err := ts.server.store.PrepareEmailVerification(
+		context.Background(),
+		buyer.user.ID,
+		"late@omderah.ir",
+		auth.HashToken(expiredRaw),
+		past.Unix(),
+		past.Add(-time.Minute).Unix(),
+	); err != nil {
+		t.Fatalf("seed expired verification token: %v", err)
+	}
+
+	ts.do(http.MethodPost, "/api/auth/verify-email", "", verifyEmailRequest{
+		Token: expiredRaw,
+	}).requireStatus(t, http.StatusGone)
+
+	expiredResetRaw := "expired-reset-token"
+	if err := ts.server.store.CreatePasswordResetToken(
+		context.Background(),
+		buyer.user.ID,
+		auth.HashToken(expiredResetRaw),
+		"",
+		past.Unix(),
+		past.Add(-time.Minute).Unix(),
+	); err != nil {
+		t.Fatalf("seed expired reset token: %v", err)
+	}
+
+	ts.do(http.MethodPost, "/api/auth/reset-password", "", resetPasswordRequest{
+		Token:       expiredResetRaw,
+		NewPassword: "ValidPassword123",
+	}).requireStatus(t, http.StatusGone)
+}

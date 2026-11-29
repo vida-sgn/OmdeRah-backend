@@ -151,3 +151,51 @@ func flipPayloadChar(raw string) string {
 
 	return parts[0] + "." + string(payload) + "." + parts[2]
 }
+
+func TestPasswordHashingAndValidation(t *testing.T) {
+	if _, err := HashPassword("short7"); !errors.Is(err, ErrPasswordTooShort) {
+		t.Fatalf("HashPassword short = %v, want ErrPasswordTooShort", err)
+	}
+
+	long := strings.Repeat("a", MaxPasswordBytes+1)
+	if _, err := HashPassword(long); !errors.Is(err, ErrPasswordTooLong) {
+		t.Fatalf("HashPassword long = %v, want ErrPasswordTooLong", err)
+	}
+
+	hash, err := HashPassword("strongpass123")
+	if err != nil {
+		t.Fatalf("HashPassword valid = %v", err)
+	}
+	if !CheckPassword(hash, "strongpass123") {
+		t.Fatal("CheckPassword failed on matching password")
+	}
+	if CheckPassword(hash, "wrongpass123") {
+		t.Fatal("CheckPassword succeeded on wrong password")
+	}
+	if CheckPassword("", "strongpass123") {
+		t.Fatal("CheckPassword succeeded on empty hash")
+	}
+}
+
+func TestNormalizeEmail(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{"  Buyer@Example.COM ", "buyer@example.com", true},
+		{"ali.rezaei@omderah.ir", "ali.rezaei@omderah.ir", true},
+		{"", "", false},
+		{"not-an-email", "", false},
+		{"Ali <ali@example.com>", "", false},
+		{"user@localhost", "", false},
+		{"user@.example.com", "", false},
+	}
+
+	for _, tc := range cases {
+		got, ok := NormalizeEmail(tc.raw)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("NormalizeEmail(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.ok)
+		}
+	}
+}

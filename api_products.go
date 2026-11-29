@@ -67,7 +67,7 @@ func (s *server) handleProduct(w http.ResponseWriter, r *http.Request) {
 	}
 
 	product, err := s.store.Product(r.Context(), id)
-	if errors.Is(err, db.ErrNotFound) {
+	if errors.Is(err, db.ErrNotFound) || (err == nil && product.Status != db.ProductStatusApproved) {
 		writeError(w, http.StatusNotFound, "product not found")
 		return
 	}
