@@ -1,0 +1,8 @@
+.git
+.gitignore
+tmp/
+uploads/
+omderah.db
+omderah.db-wal
+omderah.db-shm
+*.exe
