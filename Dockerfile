@@ -2,6 +2,8 @@
 
 FROM golang:alpine AS builder
 WORKDIR /app
+ENV GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct
+ENV GODEBUG=http2client=0
 
 COPY go.mod go.sum ./
 RUN go mod download
