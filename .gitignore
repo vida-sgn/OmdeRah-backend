@@ -10,3 +10,6 @@ omderah.db-journal
 
 # Files uploaded for a supplier registration (see api_registrations.go)
 uploads/
+
+# Environment variables (never commit real secrets)
+.env
